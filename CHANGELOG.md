@@ -6,6 +6,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-11-29
+
+- chore: bundle Paymos PHP SDK v1.13.1
+- chore: rebuild canonical CMS package
+
 ## [1.0.5] - 2026-11-28
 
 - fix(blesta): cron task, staff permissions, partial payments, refunds
