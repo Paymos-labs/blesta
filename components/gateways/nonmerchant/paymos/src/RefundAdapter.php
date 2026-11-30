@@ -20,6 +20,10 @@ use Paymos\Webhook\WebhookEvent;
 
 final class RefundAdapter implements NativeRefundProjectorInterface
 {
+    private const MAX_PANEL_DISCOVERY_PAGES = 10;
+    private const MAX_CRON_INTENTS = 500;
+    private const MAX_CRON_PAGES = 10;
+
     private const UNMANAGED_FIELDS = array(
         'address',
         'destination_address',
@@ -241,10 +245,27 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             if ($intent->cashState() === RefundStates::COMPLETED
                 && $intent->projectionState() === RefundStates::PROJECTION_APPLIED
                 && $intent->withdrawalId() !== null) {
+                $draft = $intent->fullDraft();
+                $originalTxId = is_array($draft) && isset($draft['original_transaction_id']) && trim((string) $draft['original_transaction_id']) !== ''
+                    ? trim((string) $draft['original_transaction_id'])
+                    : trim((string) ($payment['transaction_id'] ?? $params['transaction_id'] ?? $intent->invoiceId()));
+                $originalRefId = is_array($draft) && isset($draft['original_reference_id']) && trim((string) $draft['original_reference_id']) !== ''
+                    ? trim((string) $draft['original_reference_id'])
+                    : $intent->invoiceId();
+                $obs = $intent->observation();
+                $markerTag = 'paymos_refund_' . $intent->withdrawalId();
+                $refundMessage = substr(
+                    $obs !== null
+                        ? 'Paymos full refund completed [' . $markerTag . '] (' . $obs->principalDecimal() . ' ' . $obs->currency() . '/' . $obs->network() . ')'
+                        : 'Paymos full refund completed [' . $markerTag . ']',
+                    0,
+                    255
+                );
                 return array(
                     'status' => 'refunded',
-                    'transaction_id' => $intent->withdrawalId(),
-                    'reference_id' => $intent->invoiceId(),
+                    'transaction_id' => $originalTxId,
+                    'reference_id' => $originalRefId,
+                    'message' => $refundMessage,
                 );
             }
 
@@ -579,55 +600,76 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 continue;
             }
 
+            $isScoped = $onlyInvoiceId !== null;
             $cursorKey = 'refund_discovery_cursor_' . $environment . '_' . substr(hash('sha256', $refundConfig['project_id']), 0, 16);
-            $cursor = $this->credentialStore->getSetting($cursorKey);
-            if ($cursor === '') {
-                $cursor = null;
+            $cursor = null;
+            if (!$isScoped) {
+                $cursor = $this->credentialStore->getSetting($cursorKey);
+                if ($cursor === '') {
+                    $cursor = null;
+                }
             }
 
-            $page = RefundDiscovery::page(
-                $this->client($environment),
-                $environment,
-                $cursor,
-                function (array $signal, string $env) use ($refundConfig, $onlyInvoiceId): bool {
-                    if ($signal['project_id'] !== $refundConfig['project_id']) {
-                        return false;
-                    }
-
-                    $intent = $this->store->findByWithdrawalId($signal['withdrawal_id'])
-                        ?: $this->store->findByExternalId($signal['external_order_id']);
-                    if ($intent !== null) {
-                        if ($onlyInvoiceId !== null && (int) $intent->paymentKey() !== $onlyInvoiceId) {
+            $maxPages = $isScoped ? self::MAX_PANEL_DISCOVERY_PAGES : 1;
+            $pageNum = 0;
+            do {
+                $pageNum++;
+                $page = RefundDiscovery::page(
+                    $this->client($environment),
+                    $environment,
+                    $cursor,
+                    function (array $signal, string $env) use ($refundConfig, $onlyInvoiceId): bool {
+                        if ($signal['project_id'] !== $refundConfig['project_id']) {
                             return false;
                         }
-                        $this->reconcile($intent->operationId());
+
+                        $intent = $this->store->findByWithdrawalId($signal['withdrawal_id'])
+                            ?: $this->store->findByExternalId($signal['external_order_id']);
+                        if ($intent !== null) {
+                            if ($onlyInvoiceId !== null && (int) $intent->paymentKey() !== $onlyInvoiceId) {
+                                return false;
+                            }
+                            $this->reconcile($intent->operationId());
+                            return true;
+                        }
+
+                        $invoiceSnapshot = $this->snapshots->findByInvoiceId($signal['invoice_id']);
+                        if ($invoiceSnapshot === null) {
+                            return false;
+                        }
+
+                        $blestaInvoiceId = $this->blestaInvoiceIdFromSnapshot($invoiceSnapshot);
+                        if ($blestaInvoiceId <= 0 || ($onlyInvoiceId !== null && $blestaInvoiceId !== $onlyInvoiceId)) {
+                            return false;
+                        }
+
+                        $this->observeExternalRefund($signal, $env, $invoiceSnapshot);
                         return true;
                     }
+                );
 
-                    $invoiceSnapshot = $this->snapshots->findByInvoiceId($signal['invoice_id']);
-                    if ($invoiceSnapshot === null) {
-                        return false;
-                    }
+                $nextCursor = is_string($page['next_cursor']) && $page['next_cursor'] !== ''
+                    ? $page['next_cursor']
+                    : null;
 
-                    $blestaInvoiceId = $this->blestaInvoiceIdFromSnapshot($invoiceSnapshot);
-                    if ($blestaInvoiceId <= 0 || ($onlyInvoiceId !== null && $blestaInvoiceId !== $onlyInvoiceId)) {
-                        return false;
-                    }
-
-                    $this->observeExternalRefund($signal, $env, $invoiceSnapshot);
-                    return true;
+                if (!$isScoped) {
+                    $this->credentialStore->putSetting($cursorKey, $nextCursor !== null ? $nextCursor : '');
                 }
-            );
 
-            $this->credentialStore->putSetting($cursorKey, is_string($page['next_cursor']) ? $page['next_cursor'] : '');
-            $checked += (int) $page['checked'];
+                $checked += (int) $page['checked'];
 
-            foreach ($page['errors'] as $errId) {
-                $this->log('refund.discovery_item_error', array(
-                    'environment' => $environment,
-                    'withdrawal_id' => $errId,
-                ), 'warning');
-            }
+                foreach ($page['errors'] as $errId) {
+                    $this->log('refund.discovery_item_error', array(
+                        'environment' => $environment,
+                        'withdrawal_id' => $errId,
+                    ), 'warning');
+                }
+
+                if (!$isScoped || $nextCursor === null || $nextCursor === $cursor) {
+                    break;
+                }
+                $cursor = $nextCursor;
+            } while ($pageNum < $maxPages);
         }
 
         return $checked;
@@ -863,14 +905,63 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     }
 
     /**
-     * Cron sweep: reconcile due refund intents and discover Dashboard-originated refunds.
+     * Cron sweep: reconcile due refund intents across cursor pages (prioritizing active intents
+     * within a bounded per-run budget) and discover Dashboard-originated refunds.
      */
     public function run(?int $now = null): void
     {
         $ts = $now ?? $this->now();
-        $page = $this->store->listDue(new \DateTimeImmutable('@' . $ts), 100, null);
+        $nowDt = new \DateTimeImmutable('@' . $ts);
 
-        foreach ($page->items() as $intent) {
+        $active = array();
+        $deferred = array();
+        $cursor = null;
+        $pages = 0;
+        $collected = 0;
+
+        while ($pages < self::MAX_CRON_PAGES && $collected < self::MAX_CRON_INTENTS) {
+            $pages++;
+            $limit = min(100, self::MAX_CRON_INTENTS - $collected);
+            $page = $this->store->listDue($nowDt, $limit, $cursor);
+            $items = $page->items();
+            if (count($items) === 0) {
+                break;
+            }
+
+            foreach ($items as $intent) {
+                $collected++;
+                $isReviewOrSettled = RefundIntentStore::isSettledTerminal($intent)
+                    || $intent->cashState() === RefundStates::REVIEW
+                    || $intent->projectionState() === RefundStates::NATIVE_REVIEW;
+                if ($isReviewOrSettled) {
+                    $deferred[] = $intent;
+                } else {
+                    $active[] = $intent;
+                }
+            }
+
+            $nextCursor = $page->nextCursor();
+            if ($nextCursor === null || $nextCursor === '' || $nextCursor === $cursor) {
+                break;
+            }
+            $cursor = $nextCursor;
+        }
+
+        foreach (array_merge($active, $deferred) as $intent) {
+            if (RefundIntentStore::isSettledTerminal($intent)) {
+                try {
+                    $this->store->withPaymentLock($intent->paymentKey(), function () use ($intent, $ts): void {
+                        $this->store->defer($intent->operationId(), $ts);
+                    });
+                } catch (\Throwable $deferError) {
+                    $this->log('refund.cron_defer_failed', array(
+                        'operation_id' => $intent->operationId(),
+                        'reason' => $this->config->sanitize($deferError->getMessage()),
+                    ), 'warning');
+                }
+                continue;
+            }
+
             try {
                 if ($intent->cashState() === RefundStates::NOT_SUBMITTED
                     && $intent->projectionState() !== RefundStates::NATIVE_REVIEW) {
@@ -937,6 +1028,12 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
             $old = $this->store->findExternalByWithdrawalId($withdrawalId);
             $row = ExternalRefundObservation::fold($old, $verified, $paymentKey);
+
+            // Preserve clean projection state when re-observing an already-projected external FULL refund
+            // (ExternalRefundObservation::fold() sets refund_unbound_full_draft_missing regardless of note_id).
+            if ($old !== null && ($row['note_id'] ?? null) !== null && $verified->mode() === RefundStates::FULL) {
+                $row['review_reason'] = $verified->status() === 'completed' ? null : 'cash_rewound';
+            }
 
             // Project verified completed external refunds once idempotently.
             if ($verified->status() === 'completed' && ($row['note_id'] ?? null) === null) {
@@ -1120,13 +1217,23 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $tx = $snapshot['transaction'];
         $mapping = $snapshot['mapping'];
 
+        $currency = strtoupper(trim((string) $tx['currency']));
+        $decimals = Config::currencyDecimals($currency);
+
         $total = AmountGuard::normalizeDecimal((string) $tx['amount']);
-        if ($total === null || $total === '0' || preg_match('/\A[0-9]+(?:\.[0-9]{1,2})?\z/', $total) !== 1) {
+        if ($total === null || $total === '0' || $total[0] === '-') {
             throw new \RuntimeException('refund_native_precision_invalid');
         }
 
         $parts = explode('.', $total, 2);
-        $minor = ltrim($parts[0] . str_pad($parts[1] ?? '', 2, '0'), '0');
+        $frac = $parts[1] ?? '';
+        if (strlen($frac) > $decimals) {
+            throw new \RuntimeException('refund_native_precision_invalid');
+        }
+
+        $minor = $decimals === 0
+            ? ltrim($parts[0], '0')
+            : ltrim($parts[0] . str_pad($frac, $decimals, '0'), '0');
         if (preg_match('/\A[1-9][0-9]*\z/', $minor) !== 1) {
             throw new \RuntimeException('refund_native_precision_invalid');
         }
@@ -1134,7 +1241,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         return array(
             'amount_decimal' => $total,
             'amount_minor' => $minor,
-            'currency' => strtoupper(trim((string) $tx['currency'])),
+            'currency' => $currency,
             'client_id' => (string) $invoice['client_id'],
             'blesta_transaction_id' => (string) $tx['id'],
             'original_transaction_id' => (string) ($tx['transaction_id'] ?? $mapping['transaction_id'] ?? ''),
@@ -1354,7 +1461,14 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $input['paymos_invoice_id'] = $paymosInvoiceId;
         }
 
-        return $this->callNative('snapshot', $input);
+        $snapshot = $this->callNative('snapshot', $input);
+        if (isset($snapshot['invoice']['company_id'])
+            && $snapshot['invoice']['company_id'] !== ''
+            && (int) $snapshot['invoice']['company_id'] !== 1) {
+            throw new \RuntimeException('paymos_company_unsupported');
+        }
+
+        return $snapshot;
     }
 
     /**
@@ -1424,7 +1538,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             }
 
             $host = new \stdClass();
-            \Loader::loadModels($host, array('Invoices', 'Transactions'));
+            \Loader::loadModels($host, array('Invoices', 'Transactions', 'GatewayManager'));
             if (!isset($host->Invoices, $host->Transactions)) {
                 throw new \RuntimeException('refund_native_api_unavailable');
             }
@@ -1433,6 +1547,17 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             if (!is_object($invObj)) {
                 throw new \RuntimeException('refund_payment_mapping_missing');
             }
+            if (!StaffPermissions::invoiceBelongsToPrimaryCompany($invObj)) {
+                throw new \RuntimeException('paymos_company_unsupported');
+            }
+
+            $gatewayId = null;
+            if (isset($host->GatewayManager) && method_exists($host->GatewayManager, 'getByClass')) {
+                $gateways = $host->GatewayManager->getByClass('paymos', StaffPermissions::companyId());
+                if (is_array($gateways) && isset($gateways[0]->id) && is_numeric($gateways[0]->id)) {
+                    $gatewayId = (int) $gateways[0]->id;
+                }
+            }
 
             $txObj = null;
             $mappingTxId = trim((string) ($mapping['transaction_id'] ?? ''));
@@ -1440,31 +1565,60 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
             if (method_exists($host->Transactions, 'getByTransactionId')) {
                 foreach (array_unique(array_filter(array($mappingTxId, $paymosInvoiceId), static fn (string $v): bool => $v !== '')) as $candidateTxId) {
-                    $found = $host->Transactions->getByTransactionId($candidateTxId, (int) $invObj->client_id);
-                    if (is_object($found)) {
+                    $found = $host->Transactions->getByTransactionId($candidateTxId, (int) $invObj->client_id, $gatewayId);
+                    if (is_object($found)
+                        && ($gatewayId === null || !isset($found->gateway_id) || $found->gateway_id === null || (int) $found->gateway_id === $gatewayId)) {
                         $txObj = $found;
                         break;
                     }
                 }
             }
-            if (!is_object($txObj) && method_exists($host->Transactions, 'getByReference')) {
-                $txObj = $host->Transactions->getByReference($paymosInvoiceId, $mappingTxId);
-            }
             if (!is_object($txObj) && method_exists($host->Transactions, 'getList')) {
-                // Blesta Transactions::getList($client_id = null, $status = 'approved', ...) defaults
-                // to $status = 'approved', which hides transactions already marked 'refunded' right after
-                // Transactions::edit(). Pass null so all statuses are searched (needed by post-apply inspect()).
-                $txList = $host->Transactions->getList((int) $invObj->client_id, null);
-                if (is_array($txList)) {
-                    foreach ($txList as $candidate) {
-                        if (!is_object($candidate)) {
-                            continue;
+                $filterPasses = $paymosInvoiceId !== ''
+                    ? array(array('reference_id' => $paymosInvoiceId), array())
+                    : array(array());
+
+                foreach ($filterPasses as $filters) {
+                    $seenIds = array();
+                    for ($page = 1; $page <= 50; $page++) {
+                        $txList = $host->Transactions->getList(
+                            (int) $invObj->client_id,
+                            'all',
+                            $page,
+                            array('date_added' => 'DESC'),
+                            $filters
+                        );
+                        if (!is_array($txList) || count($txList) === 0) {
+                            break;
                         }
-                        $candRef = trim((string) ($candidate->reference_id ?? ''));
-                        $candTx = trim((string) ($candidate->transaction_id ?? ''));
-                        if (($paymosInvoiceId !== '' && ($candRef === $paymosInvoiceId || $candTx === $paymosInvoiceId))
-                            || ($mappingTxId !== '' && $candTx === $mappingTxId)) {
-                            $txObj = $candidate;
+                        $newOnPage = 0;
+                        foreach ($txList as $candidate) {
+                            if (!is_object($candidate)) {
+                                continue;
+                            }
+                            $cid = isset($candidate->id) ? (string) $candidate->id : '';
+                            if ($cid !== '') {
+                                if (isset($seenIds[$cid])) {
+                                    continue;
+                                }
+                                $seenIds[$cid] = true;
+                                $newOnPage++;
+                            } else {
+                                $newOnPage++;
+                            }
+                            if ($gatewayId !== null && isset($candidate->gateway_id) && $candidate->gateway_id !== null
+                                && (int) $candidate->gateway_id !== $gatewayId) {
+                                continue;
+                            }
+                            $candRef = trim((string) ($candidate->reference_id ?? ''));
+                            $candTx = trim((string) ($candidate->transaction_id ?? ''));
+                            if (($paymosInvoiceId !== '' && ($candRef === $paymosInvoiceId || $candTx === $paymosInvoiceId))
+                                || ($mappingTxId !== '' && $candTx === $mappingTxId)) {
+                                $txObj = $candidate;
+                                break 3;
+                            }
+                        }
+                        if ($newOnPage === 0) {
                             break;
                         }
                     }
@@ -1628,12 +1782,12 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
 
         if ($canRefundFull) {
-            $html .= '<button type="button" class="btn btn-default paymos-refund-btn" data-mode="full" data-token="' . $e($tokens[RefundStates::FULL]) . '">'
+            $html .= '<button type="button" class="btn btn-secondary paymos-refund-btn" data-mode="full" data-token="' . $e($tokens[RefundStates::FULL]) . '">'
                 . $e(Translation::text('Paymos.refunds.button_full', $locale))
                 . '</button> ';
         }
         if ($canRefundOverpayment) {
-            $html .= '<button type="button" class="btn btn-default paymos-refund-btn" data-mode="overpayment" data-token="' . $e($tokens[RefundStates::OVERPAYMENT]) . '">'
+            $html .= '<button type="button" class="btn btn-secondary paymos-refund-btn" data-mode="overpayment" data-token="' . $e($tokens[RefundStates::OVERPAYMENT]) . '">'
                 . $e(Translation::text('Paymos.refunds.button_overpayment', $locale))
                 . '</button>';
         }

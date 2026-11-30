@@ -11,9 +11,10 @@ use Paymos\Plugin\StatusMapper;
 
 final class Reconciler
 {
-    public const THROTTLE_SECONDS = 600;
+    public const THROTTLE_SECONDS = 540;
     public const LOOKBACK_SECONDS = 86400;
     public const BATCH_LIMIT = 50;
+    public const LATE_SWEEP_LIMIT = 25;
     public const LAST_RUN_SETTING = 'reconcile_last_run';
 
     /** @var Config */
@@ -72,7 +73,8 @@ final class Reconciler
 
     /**
      * Sweep up to 50 unpaid Paymos invoices created within the last 24 hours,
-     * throttled to once every 600 seconds.
+     * bounded late-payment candidates, and paid snapshots awaiting Blesta confirmation,
+     * throttled to once every 540 seconds under a non-blocking advisory lock.
      *
      * @return array{ran: bool, checked: int, applied: int, errors: int}
      */
@@ -83,66 +85,117 @@ final class Reconciler
             return array('ran' => false, 'checked' => 0, 'applied' => 0, 'errors' => 0);
         }
 
-        $this->credentialStore->putSetting(self::LAST_RUN_SETTING, (string) $ts);
-
-        $rows = $this->snapshots->findUnpaidRecent(self::BATCH_LIMIT, $ts - self::LOOKBACK_SECONDS);
-        $checked = 0;
-        $applied = 0;
-        $errors = 0;
-
-        foreach ($rows as $row) {
-            if (CheckoutService::isPendingIntent($row)) {
-                continue;
-            }
-            $invoiceId = isset($row['paymos_invoice_id']) ? trim((string) $row['paymos_invoice_id']) : '';
-            $environment = isset($row['environment']) ? trim((string) $row['environment']) : '';
-            if ($invoiceId === '' || strncmp($invoiceId, 'pending:', 8) === 0 || !$this->config->hasEnvironment($environment)) {
-                continue;
+        $result = $this->snapshots->withReconcileLock(function () use ($ts, $force): array {
+            if (!$force && !$this->isDue($ts)) {
+                return array('ran' => false, 'checked' => 0, 'applied' => 0, 'errors' => 0);
             }
 
-            try {
-                $sdkReconciler = new InvoiceReconciler($this->client($environment));
-                $results = $sdkReconciler->reconcile(array($invoiceId));
-                if (count($results) === 0) {
-                    continue;
-                }
-                $checked++;
-                $rec = $results[0];
-                $invoice = $rec->invoice();
+            $this->credentialStore->putSetting(self::LAST_RUN_SETTING, (string) $ts);
 
-                if (!$this->snapshotMatches($row, $invoice)) {
-                    $this->log('reconcile.snapshot_mismatch', array(
-                        'paymos_invoice_id' => $invoiceId,
-                        'external_order_id' => $row['external_order_id'] ?? '',
-                    ), 'warning');
-                    continue;
-                }
+            $since = $ts - self::LOOKBACK_SECONDS;
+            $rows = $this->snapshots->findUnpaidRecent(self::BATCH_LIMIT, $since);
+            $checked = 0;
+            $applied = 0;
+            $errors = 0;
 
-                $isPaidLate = !empty($invoice['paid_late_at'])
-                    && in_array(strtolower($rec->status()), array('expired', 'underpaid'), true);
-
-                if (!$isPaidLate && $rec->action() === StatusMapper::ACTION_IGNORE) {
-                    continue;
-                }
-
-                if ($this->callbackProcessor->applyTrustedInvoice($invoice, $row, $ts)) {
-                    $applied++;
-                }
-            } catch (\Throwable $e) {
-                $errors++;
-                $this->log('reconcile.error', array(
-                    'paymos_invoice_id' => $invoiceId,
-                    'error' => $this->config->sanitize($e->getMessage()),
-                ), 'error');
+            foreach ($rows as $row) {
+                $this->reconcileRow($row, $ts, false, $checked, $applied, $errors);
             }
+
+            // Bounded sweep for recent (<24h) expired/underpaid rows that have not been noted paid_late yet.
+            $lateRows = $this->snapshots->findLatePaymentCandidates(self::LATE_SWEEP_LIMIT, $since);
+            foreach ($lateRows as $row) {
+                $this->reconcileRow($row, $ts, true, $checked, $applied, $errors);
+            }
+
+            // Recovery sweep for paid/paid_over snapshots whose Blesta transaction was never confirmed.
+            $unconfirmedPaid = $this->snapshots->findPaidUnconfirmedRecent(self::BATCH_LIMIT, $since);
+            foreach ($unconfirmedPaid as $row) {
+                try {
+                    if ($this->callbackProcessor->confirmPaidSnapshot($row)) {
+                        $applied++;
+                    }
+                } catch (\Throwable $e) {
+                    $errors++;
+                    $this->log('reconcile.unconfirmed_paid_error', array(
+                        'paymos_invoice_id' => (string) ($row['paymos_invoice_id'] ?? ''),
+                        'error' => $this->config->sanitize($e->getMessage()),
+                    ), 'error');
+                }
+            }
+
+            return array(
+                'ran' => true,
+                'checked' => $checked,
+                'applied' => $applied,
+                'errors' => $errors,
+            );
+        });
+
+        return is_array($result)
+            ? $result
+            : array('ran' => false, 'checked' => 0, 'applied' => 0, 'errors' => 0);
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private function reconcileRow(
+        array $row,
+        int $ts,
+        bool $lateCandidatesOnly,
+        int &$checked,
+        int &$applied,
+        int &$errors
+    ): void {
+        if (CheckoutService::isPendingIntent($row)) {
+            return;
+        }
+        $invoiceId = isset($row['paymos_invoice_id']) ? trim((string) $row['paymos_invoice_id']) : '';
+        $environment = isset($row['environment']) ? trim((string) $row['environment']) : '';
+        if ($invoiceId === '' || strncmp($invoiceId, 'pending:', 8) === 0 || !$this->config->hasEnvironment($environment)) {
+            return;
         }
 
-        return array(
-            'ran' => true,
-            'checked' => $checked,
-            'applied' => $applied,
-            'errors' => $errors,
-        );
+        try {
+            $sdkReconciler = new InvoiceReconciler($this->client($environment));
+            $results = $sdkReconciler->reconcile(array($invoiceId));
+            if (count($results) === 0) {
+                return;
+            }
+            $checked++;
+            $rec = $results[0];
+            $invoice = $rec->invoice();
+
+            if (!$this->snapshotMatches($row, $invoice)) {
+                $this->log('reconcile.snapshot_mismatch', array(
+                    'paymos_invoice_id' => $invoiceId,
+                    'external_order_id' => $row['external_order_id'] ?? '',
+                ), 'warning');
+                return;
+            }
+
+            $isPaidLate = !empty($invoice['paid_late_at'])
+                && in_array(strtolower($rec->status()), array('expired', 'underpaid'), true);
+
+            if ($lateCandidatesOnly) {
+                if (!$isPaidLate) {
+                    return;
+                }
+            } elseif (!$isPaidLate && $rec->action() === StatusMapper::ACTION_IGNORE) {
+                return;
+            }
+
+            if ($this->callbackProcessor->applyTrustedInvoice($invoice, $row, $ts)) {
+                $applied++;
+            }
+        } catch (\Throwable $e) {
+            $errors++;
+            $this->log('reconcile.error', array(
+                'paymos_invoice_id' => $invoiceId,
+                'error' => $this->config->sanitize($e->getMessage()),
+            ), 'error');
+        }
     }
 
     /**

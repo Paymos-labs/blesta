@@ -73,3 +73,5 @@ $lang['Paymos.refunds.invoice_required'] = 'Enter a valid Blesta invoice ID.';
 $lang['Paymos.!error.refund.credit_unsupported'] = 'This Paymos payment added account credit and is not tied to an invoice, so it cannot be refunded from Blesta. Refund it in the Paymos Dashboard and adjust the client credit manually.';
 $lang['Paymos.refunds.payment_label'] = 'Payment {paymos_invoice_id}: {amount} {currency}';
 $lang['Paymos.!error.refund.payment_selection_required'] = 'This invoice has several Paymos payments. Choose the payment to refund on the Paymos Refunds page.';
+$lang['Paymos.!error.company_unsupported'] = 'Paymos only supports the primary Blesta company (company_id = 1). Multi-company setups are not supported.';
+$lang['Paymos.note.manual_review.deleted_or_voided'] = 'Paymos invoice {paymos_invoice_id} was paid ({amount} {currency}), but the Blesta invoice was deleted, voided, or belongs to another company. Blesta did not record this payment. Review the account and apply credit manually or refund it in the Paymos Dashboard.';

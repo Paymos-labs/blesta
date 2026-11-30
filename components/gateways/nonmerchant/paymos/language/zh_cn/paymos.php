@@ -73,3 +73,5 @@ $lang['Paymos.refunds.invoice_required'] = '请输入有效的 Blesta 账单编�
 $lang['Paymos.!error.refund.credit_unsupported'] = '这笔 Paymos 付款充值了客户余额，未关联任何账单，因此无法在 Blesta 中退款。请在 Paymos 控制台中退款，并手动调整客户余额。';
 $lang['Paymos.refunds.payment_label'] = '付款 {paymos_invoice_id}：{amount} {currency}';
 $lang['Paymos.!error.refund.payment_selection_required'] = '此账单有多笔 Paymos 付款。请在「Paymos 退款」页面选择要退款的付款。';
+$lang['Paymos.!error.company_unsupported'] = 'Paymos 仅支持主 Blesta 公司（company_id = 1），不支持多公司配置。';
+$lang['Paymos.note.manual_review.deleted_or_voided'] = 'Paymos 账单 {paymos_invoice_id} 已支付（{amount} {currency}），但对应的 Blesta 账单已被删除、作废或属于其他公司。Blesta 未记录这笔付款。请检查客户账户并手动入账，或在 Paymos 控制台中退款。';

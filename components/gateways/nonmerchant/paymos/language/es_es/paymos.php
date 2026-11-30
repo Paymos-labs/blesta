@@ -73,3 +73,5 @@ $lang['Paymos.refunds.invoice_required'] = 'Introduce un ID de factura de Blesta
 $lang['Paymos.!error.refund.credit_unsupported'] = 'Este pago de Paymos recargó el saldo del cliente y no está vinculado a ninguna factura, por lo que no se puede reembolsar desde Blesta. Reembólsalo en el panel de Paymos y ajusta el saldo del cliente manualmente.';
 $lang['Paymos.refunds.payment_label'] = 'Pago {paymos_invoice_id}: {amount} {currency}';
 $lang['Paymos.!error.refund.payment_selection_required'] = 'Esta factura tiene varios pagos de Paymos. Elige el pago que quieres reembolsar en la página «Reembolsos de Paymos».';
+$lang['Paymos.!error.company_unsupported'] = 'Paymos solo es compatible con la empresa principal de Blesta (company_id = 1). No se admiten configuraciones multiempresa.';
+$lang['Paymos.note.manual_review.deleted_or_voided'] = 'La factura de Paymos {paymos_invoice_id} se pagó ({amount} {currency}), pero la factura de Blesta fue eliminada, anulada o pertenece a otra empresa. Blesta no registró este pago. Revisa la cuenta y añade el saldo manualmente o reembólsalo en el panel de Paymos.';

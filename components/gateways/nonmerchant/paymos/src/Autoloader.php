@@ -35,27 +35,41 @@ final class Autoloader
 
             $relative = str_replace('\\', '/', substr($class, strlen($sdkPrefix))) . '.php';
 
-            $bundledPath = dirname(__DIR__) . '/vendor/paymos/php-sdk/src/' . $relative;
-            if (is_file($bundledPath)) {
-                require_once $bundledPath;
-                return;
-            }
-
-            $envSdkSrc = getenv('PAYMOS_SDK_SRC');
-            if (is_string($envSdkSrc) && trim($envSdkSrc) !== '') {
-                $envBase = rtrim(trim($envSdkSrc), '/\\');
-                foreach (array($envBase . '/' . $relative, $envBase . '/src/' . $relative) as $envPath) {
-                    if (is_file($envPath)) {
-                        require_once $envPath;
-                        return;
-                    }
+            foreach (self::resolveSdkRoots() as $root) {
+                $candidate = $root . '/' . $relative;
+                if (is_file($candidate)) {
+                    require_once $candidate;
+                    return;
                 }
             }
-
-            $monorepoPath = dirname(__DIR__, 6) . '/php-sdk/src/' . $relative;
-            if (is_file($monorepoPath)) {
-                require_once $monorepoPath;
-            }
         });
+    }
+
+    /**
+     * Resolve PHP SDK source directories.
+     * When the production bundled vendor directory exists, NEVER consult PAYMOS_SDK_SRC
+     * or probe parent directories above the installation root.
+     *
+     * @return array<int, string>
+     */
+    public static function resolveSdkRoots(?string $gatewayDir = null): array
+    {
+        $baseDir = $gatewayDir !== null ? rtrim($gatewayDir, '/\\') : dirname(__DIR__);
+        $bundledRoot = $baseDir . '/vendor/paymos/php-sdk/src';
+        if (is_dir($bundledRoot)) {
+            return array($bundledRoot);
+        }
+
+        $roots = array();
+        $envSdkSrc = getenv('PAYMOS_SDK_SRC');
+        if (is_string($envSdkSrc) && trim($envSdkSrc) !== '') {
+            $envBase = rtrim(trim($envSdkSrc), '/\\');
+            $roots[] = $envBase;
+            $roots[] = $envBase . '/src';
+        }
+
+        $roots[] = dirname($baseDir, 5) . '/php-sdk/src';
+
+        return $roots;
     }
 }

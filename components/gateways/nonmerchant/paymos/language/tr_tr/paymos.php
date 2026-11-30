@@ -73,3 +73,5 @@ $lang['Paymos.refunds.invoice_required'] = 'Geçerli bir Blesta fatura numarası
 $lang['Paymos.!error.refund.credit_unsupported'] = 'Bu Paymos ödemesi müşterinin bakiyesine eklendi ve bir faturaya bağlı değil, bu yüzden Blesta üzerinden iade edilemez. İadeyi Paymos panelinden yapın ve müşteri bakiyesini elle düzeltin.';
 $lang['Paymos.refunds.payment_label'] = 'Ödeme {paymos_invoice_id}: {amount} {currency}';
 $lang['Paymos.!error.refund.payment_selection_required'] = 'Bu faturanın birden fazla Paymos ödemesi var. İade edilecek ödemeyi “Paymos İadeleri” sayfasında seçin.';
+$lang['Paymos.!error.company_unsupported'] = 'Paymos yalnızca birincil Blesta şirketini (company_id = 1) destekler. Çok şirketli kurulumlar desteklenmez.';
+$lang['Paymos.note.manual_review.deleted_or_voided'] = 'Paymos faturası {paymos_invoice_id} ödendi ({amount} {currency}), ancak Blesta faturası silinmiş, iptal edilmiş veya başka bir şirkete ait. Blesta bu ödemeyi kaydetmedi. Hesabı kontrol edin ve tutarı elle bakiye olarak ekleyin ya da Paymos panelinden iade edin.';

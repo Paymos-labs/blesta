@@ -56,13 +56,15 @@ final class CredentialStore
             return;
         }
 
-        $valueColumn = $this->db->driverName() === 'mysql' ? 'LONGTEXT' : 'TEXT';
+        $driver = $this->db->driverName();
+        $valueColumn = $driver === 'mysql' ? 'LONGTEXT' : 'TEXT';
+        $suffix = $driver === 'mysql' ? ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci' : '';
         $this->db->execute(
             'CREATE TABLE IF NOT EXISTS ' . self::TABLE . ' ('
             . 'setting_key VARCHAR(128) PRIMARY KEY, '
             . 'setting_value ' . $valueColumn . ' NOT NULL, '
             . 'updated_at BIGINT NOT NULL'
-            . ')'
+            . ')' . $suffix
         );
 
         $this->schemaEnsured = true;
@@ -255,6 +257,31 @@ final class CredentialStore
             'DELETE FROM ' . self::TABLE . ' WHERE setting_key = ?',
             array($key)
         );
+    }
+
+    /**
+     * Purge encrypted credentials, connect state, and operational tables when the last Paymos
+     * component is uninstalled from Blesta. Historical invoice/refund audit tables are preserved.
+     */
+    public static function purgeOperationalStorage(DbDriverInterface $db): void
+    {
+        if ($db->tableExists(self::TABLE)) {
+            $db->execute(
+                'DELETE FROM ' . self::TABLE . ' WHERE setting_key = ?',
+                array(self::CREDENTIALS_KEY)
+            );
+            $db->execute(
+                'DELETE FROM ' . self::TABLE . ' WHERE setting_key = ?',
+                array(self::STATE_KEY)
+            );
+            if (!$db->inTransaction()) {
+                $db->execute('DROP TABLE IF EXISTS ' . self::TABLE);
+            }
+        }
+
+        if ($db->tableExists(PdoEventStore::TABLE) && !$db->inTransaction()) {
+            $db->execute('DROP TABLE IF EXISTS ' . PdoEventStore::TABLE);
+        }
     }
 
     public static function uuidV4(): string

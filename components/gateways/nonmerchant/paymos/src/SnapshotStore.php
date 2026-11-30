@@ -75,7 +75,7 @@ final class SnapshotStore
                 . 'INDEX idx_paymos_snapshots_platform_ref (platform_ref), '
                 . 'INDEX idx_paymos_snapshots_blesta_inv (blesta_invoice_id), '
                 . 'INDEX idx_paymos_snapshots_status_created (status, created_at)'
-                . ')'
+                . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
             );
         } else {
             $this->db->execute(
@@ -171,11 +171,134 @@ final class SnapshotStore
         $updatable = $row;
         unset($updatable['external_order_id'], $updatable['created_at']);
 
+        // Never allow an upsert to clobber a snapshot that already reached a final status.
         $this->db->casUpdate(
             self::TABLE,
             $updatable,
-            array('external_order_id' => $externalOrderId)
+            array(
+                'external_order_id' => $externalOrderId,
+                'final_status' => null,
+            )
         );
+    }
+
+    /**
+     * Insert-only creation of a new STATUS_CREATING intent. Returns false on PK conflict
+     * without overwriting any existing row.
+     *
+     * @param array<string, mixed> $snapshot
+     */
+    public function insertIntent(array $snapshot): bool
+    {
+        $this->ensureSchema();
+
+        $externalOrderId = trim((string) ($snapshot['external_order_id'] ?? ''));
+        if ($externalOrderId === '') {
+            throw new \InvalidArgumentException('Snapshot external_order_id is required.');
+        }
+
+        $now = $this->now();
+        $status = isset($snapshot['status']) && is_string($snapshot['status']) && trim($snapshot['status']) !== ''
+            ? strtolower(trim($snapshot['status']))
+            : CheckoutService::STATUS_CREATING;
+
+        $row = array(
+            'external_order_id' => $externalOrderId,
+            'paymos_invoice_id' => (string) ($snapshot['paymos_invoice_id'] ?? ''),
+            'platform_ref' => (string) ($snapshot['platform_ref'] ?? ''),
+            'blesta_invoice_id' => isset($snapshot['blesta_invoice_id']) && $snapshot['blesta_invoice_id'] !== null && $snapshot['blesta_invoice_id'] !== ''
+                ? (int) $snapshot['blesta_invoice_id']
+                : null,
+            'client_id' => isset($snapshot['client_id']) && $snapshot['client_id'] !== '' ? (string) $snapshot['client_id'] : null,
+            'payload_meta' => isset($snapshot['payload_meta']) && $snapshot['payload_meta'] !== null ? (string) $snapshot['payload_meta'] : null,
+            'amount' => (string) ($snapshot['amount'] ?? ''),
+            'currency' => strtoupper(trim((string) ($snapshot['currency'] ?? ''))),
+            'environment' => (string) ($snapshot['environment'] ?? ''),
+            'project_id' => (string) ($snapshot['project_id'] ?? ''),
+            'payment_url' => (string) ($snapshot['payment_url'] ?? ''),
+            'transaction_id' => null,
+            'status' => $status,
+            'final_status' => null,
+            'paid_late_noted' => null,
+            'expires_at' => isset($snapshot['expires_at']) && $snapshot['expires_at'] !== null ? (int) $snapshot['expires_at'] : null,
+            'renewal_attempt' => isset($snapshot['renewal_attempt']) ? (int) $snapshot['renewal_attempt'] : 0,
+            'created_at' => isset($snapshot['created_at']) ? (int) $snapshot['created_at'] : $now,
+            'updated_at' => isset($snapshot['updated_at']) ? (int) $snapshot['updated_at'] : $now,
+        );
+
+        return $this->db->insertUnique(self::TABLE, $row, 'external_order_id');
+    }
+
+    /**
+     * Compare-and-swap a STATUS_CREATING intent to its newly created Paymos invoice.
+     * Never overwrites a row that was already bound or finalized by a concurrent request/webhook.
+     */
+    public function bindCreatedInvoice(
+        string $externalOrderId,
+        string $pendingInvoiceId,
+        string $paymosInvoiceId,
+        string $paymentUrl,
+        string $status,
+        ?int $expiresAt
+    ): bool {
+        $this->ensureSchema();
+
+        return $this->db->casUpdate(
+            self::TABLE,
+            array(
+                'paymos_invoice_id' => $paymosInvoiceId,
+                'payment_url' => $paymentUrl,
+                'status' => strtolower(trim($status)),
+                'expires_at' => $expiresAt,
+                'updated_at' => $this->now(),
+            ),
+            array(
+                'external_order_id' => $externalOrderId,
+                'paymos_invoice_id' => $pendingInvoiceId,
+                'status' => CheckoutService::STATUS_CREATING,
+                'final_status' => null,
+            )
+        ) === 1;
+    }
+
+    /**
+     * Serialize checkout creation per platform_ref so concurrent requests cannot race
+     * on the same external_order_id or mint duplicate Paymos invoices.
+     *
+     * @return mixed
+     */
+    public function withCheckoutLock(string $platformRef, callable $action)
+    {
+        $lockName = 'paymos-blesta-checkout:' . substr(hash('sha256', trim($platformRef)), 0, 40);
+        if (!$this->db->acquireNamedLock($lockName, 10)) {
+            throw new EventInProgressException('paymos_checkout_busy');
+        }
+
+        try {
+            return $action();
+        } finally {
+            $this->db->releaseNamedLock($lockName);
+        }
+    }
+
+    /**
+     * Acquire a non-blocking advisory lock for scheduled invoice reconciliation.
+     * Returns null without running $action when another tick holds the lock.
+     *
+     * @return mixed
+     */
+    public function withReconcileLock(callable $action)
+    {
+        $lockName = 'paymos-blesta-reconcile';
+        if (!$this->db->acquireNamedLock($lockName, 0)) {
+            return null;
+        }
+
+        try {
+            return $action();
+        } finally {
+            $this->db->releaseNamedLock($lockName);
+        }
     }
 
     /**
@@ -462,6 +585,66 @@ final class SnapshotStore
         );
     }
 
+    /**
+     * Find recent paid/paid_over snapshots whose Blesta transaction has not yet been confirmed.
+     * Allows cron recovery if Blesta failed to book a payment after the webhook committed.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function findPaidUnconfirmedRecent(int $limit = 50, ?int $sinceTimestamp = null): array
+    {
+        $this->ensureSchema();
+        $safeLimit = max(1, min(100, $limit));
+        $since = $sinceTimestamp !== null ? $sinceTimestamp : ($this->now() - 86400);
+        $scanLimit = max($safeLimit * 4, 200);
+
+        $rows = $this->db->fetchAll(
+            'SELECT * FROM ' . self::TABLE
+            . " WHERE status IN ('paid', 'paid_over')"
+            . ' AND created_at >= ?'
+            . ' ORDER BY updated_at ASC LIMIT ' . $scanLimit,
+            array($since)
+        );
+
+        $result = array();
+        foreach ($rows as $row) {
+            if (trim((string) ($row['transaction_id'] ?? '')) === '') {
+                continue;
+            }
+            $meta = self::decodeMeta(isset($row['payload_meta']) ? (string) $row['payload_meta'] : null);
+            if (!empty($meta['blesta_transaction_confirmed']) || !empty($meta['manual_review'])) {
+                continue;
+            }
+            $result[] = $row;
+            if (count($result) >= $safeLimit) {
+                break;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Find recent expired/underpaid snapshots not yet checked/noted for late payments.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function findLatePaymentCandidates(int $limit = 25, ?int $sinceTimestamp = null): array
+    {
+        $this->ensureSchema();
+        $safeLimit = max(1, min(100, $limit));
+        $since = $sinceTimestamp !== null ? $sinceTimestamp : ($this->now() - 86400);
+
+        return $this->db->fetchAll(
+            'SELECT * FROM ' . self::TABLE
+            . " WHERE status IN ('expired', 'underpaid')"
+            . ' AND paid_late_noted IS NULL'
+            . ' AND created_at >= ?'
+            . ' ORDER BY created_at ASC LIMIT ' . $safeLimit,
+            array($since)
+        );
+    }
+
     public function updateStatus(string $paymosInvoiceId, string $status, ?string $transactionId = null): void
     {
         $paymosInvoiceId = trim($paymosInvoiceId);
@@ -575,31 +758,57 @@ final class SnapshotStore
     }
 
     /**
+     * Atomically set a single key in payload_meta using optimistic CAS with retry so concurrent
+     * writers updating distinct flags never overwrite each other.
+     *
      * @param mixed $value
      */
     public function updateMetaFlag(string $externalOrderId, string $key, $value): void
     {
-        $snapshot = $this->findByExternalOrderId($externalOrderId);
-        if ($snapshot === null) {
+        $externalOrderId = trim($externalOrderId);
+        if ($externalOrderId === '') {
             return;
         }
 
-        $meta = self::decodeMeta(isset($snapshot['payload_meta']) ? (string) $snapshot['payload_meta'] : null);
-        $meta[$key] = $value;
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $snapshot = $this->findByExternalOrderId($externalOrderId);
+            if ($snapshot === null) {
+                return;
+            }
 
-        $encoded = json_encode($meta, JSON_UNESCAPED_SLASHES);
-        if (!is_string($encoded)) {
-            return;
+            $rawMeta = isset($snapshot['payload_meta']) && $snapshot['payload_meta'] !== null
+                ? (string) $snapshot['payload_meta']
+                : null;
+            $meta = self::decodeMeta($rawMeta);
+            $meta[$key] = $value;
+
+            $encoded = json_encode($meta, JSON_UNESCAPED_SLASHES);
+            if (!is_string($encoded)) {
+                return;
+            }
+
+            if ($rawMeta !== null && $rawMeta === $encoded) {
+                return;
+            }
+
+            $affected = $this->db->casUpdate(
+                self::TABLE,
+                array(
+                    'payload_meta' => $encoded,
+                    'updated_at' => $this->now(),
+                ),
+                array(
+                    'external_order_id' => $externalOrderId,
+                    'payload_meta' => $rawMeta,
+                )
+            );
+
+            if ($affected === 1) {
+                return;
+            }
         }
 
-        $this->db->casUpdate(
-            self::TABLE,
-            array(
-                'payload_meta' => $encoded,
-                'updated_at' => $this->now(),
-            ),
-            array('external_order_id' => $externalOrderId)
-        );
+        throw new \RuntimeException('Snapshot metadata update conflicted after retries.');
     }
 
     /**

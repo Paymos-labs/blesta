@@ -73,3 +73,5 @@ $lang['Paymos.refunds.invoice_required'] = 'Укажите номер счёта
 $lang['Paymos.!error.refund.credit_unsupported'] = 'Эта оплата Paymos пополнила баланс клиента и не привязана к счёту, поэтому вернуть её из Blesta нельзя. Сделайте возврат в кабинете Paymos и скорректируйте баланс клиента вручную.';
 $lang['Paymos.refunds.payment_label'] = 'Оплата {paymos_invoice_id}: {amount} {currency}';
 $lang['Paymos.!error.refund.payment_selection_required'] = 'У этого счёта несколько оплат Paymos. Выберите оплату для возврата на странице «Возвраты Paymos».';
+$lang['Paymos.!error.company_unsupported'] = 'Paymos работает только с основной компанией Blesta (company_id = 1). Мультикомпанейный режим не поддерживается.';
+$lang['Paymos.note.manual_review.deleted_or_voided'] = 'Счёт Paymos {paymos_invoice_id} оплачен ({amount} {currency}), но счёт Blesta удалён, аннулирован или относится к другой компании. Blesta эту оплату не записала. Проверьте аккаунт, зачислите сумму вручную или верните её в кабинете Paymos.';

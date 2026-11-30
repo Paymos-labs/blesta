@@ -13,3 +13,4 @@ $lang['PaymosPlugin.error.invalid_action'] = '未知的连接操作。';
 $lang['PaymosPlugin.permission.admin_main'] = 'Paymos';
 $lang['PaymosPlugin.permission.admin_connect'] = '连接 Paymos';
 $lang['PaymosPlugin.permission.admin_refunds'] = 'Paymos 退款';
+$lang['PaymosPlugin.error.company_unsupported'] = 'Paymos 仅支持主 Blesta 公司（company_id = 1）。';

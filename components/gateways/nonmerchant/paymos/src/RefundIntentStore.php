@@ -20,6 +20,7 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
 {
     public const TABLE = 'paymos_refund_intents';
     public const EXTERNAL_TABLE = 'paymos_refund_external';
+    public const NEXT_CHECK_STOPPED = 0;
 
     /** @var DbDriverInterface */
     private $db;
@@ -90,7 +91,7 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
                     . 'UNIQUE KEY uniq_paymos_refund_withdrawal (withdrawal_id), '
                     . 'INDEX idx_paymos_refund_payment (native_payment_key), '
                     . 'INDEX idx_paymos_refund_due (next_check, operation_id)'
-                    . ') ENGINE=InnoDB'
+                    . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
                 );
             } else {
                 $this->db->execute(
@@ -126,7 +127,7 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
                     . 'updated_at BIGINT NOT NULL, '
                     . 'INDEX idx_paymos_refund_ext_payment (native_payment_key), '
                     . 'INDEX idx_paymos_refund_ext_invoice (invoice_id)'
-                    . ') ENGINE=InnoDB'
+                    . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
                 );
             } else {
                 $this->db->execute(
@@ -490,12 +491,18 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
         }
 
         $this->ensureSchema();
-        $this->transaction(function () use ($operationId, $cashState, $projectionState, $reason): void {
-            $this->save($this->getIntent($operationId), array(
-                'cash_state' => $cashState,
-                'projection_state' => $projectionState,
-                'review_reason' => $reason,
-            ));
+        $isSettled = ($cashState === RefundStates::COMPLETED && $projectionState === RefundStates::PROJECTION_APPLIED)
+            || in_array($cashState, array(RefundStates::FAILED, RefundStates::CANCELLED), true);
+        $this->transaction(function () use ($operationId, $cashState, $projectionState, $reason, $isSettled): void {
+            $this->save(
+                $this->getIntent($operationId),
+                array(
+                    'cash_state' => $cashState,
+                    'projection_state' => $projectionState,
+                    'review_reason' => $reason,
+                ),
+                $isSettled ? self::NEXT_CHECK_STOPPED : null
+            );
         });
     }
 
@@ -544,13 +551,20 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
         });
     }
 
+    public static function isSettledTerminal(RefundIntent $intent): bool
+    {
+        return ($intent->cashState() === RefundStates::COMPLETED
+                && $intent->projectionState() === RefundStates::PROJECTION_APPLIED)
+            || in_array($intent->cashState(), array(RefundStates::FAILED, RefundStates::CANCELLED), true);
+    }
+
     public function listDue(\DateTimeImmutable $now, int $limit, ?string $cursor): RefundIntentPage
     {
         $this->ensureSchema();
         $safeLimit = max(1, min(100, $limit));
         $items = $this->intents(
-            'next_check <= ? AND operation_id > ? ORDER BY operation_id ASC LIMIT ' . $safeLimit,
-            array($now->getTimestamp(), $cursor !== null ? $cursor : '')
+            'next_check > ? AND next_check <= ? AND operation_id > ? ORDER BY operation_id ASC LIMIT ' . $safeLimit,
+            array(self::NEXT_CHECK_STOPPED, $now->getTimestamp(), $cursor !== null ? $cursor : '')
         );
 
         $nextCursor = count($items) === $safeLimit ? $items[count($items) - 1]->operationId() : null;
@@ -564,22 +578,29 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
         $this->transaction(function () use ($operationId, $ts): void {
             $intent = $this->getIntent($operationId);
             $data = $intent->toArray();
-            $historical = in_array($intent->cashState(), array(
-                RefundStates::COMPLETED, RefundStates::FAILED, RefundStates::CANCELLED, RefundStates::REVIEW,
-            ), true);
-
             $checks = ((int) ($data['checks'] ?? 0)) + 1;
             $changes = array('checks' => $checks);
+
+            // Settled terminal intents (COMPLETED + PROJECTION_APPLIED, FAILED, CANCELLED)
+            // stop polling permanently so historical rows never starve active refunds.
+            if (self::isSettledTerminal($intent)) {
+                $this->save($intent, $changes, self::NEXT_CHECK_STOPPED);
+                return;
+            }
+
+            // COMPLETED + PROJECTION_PENDING MUST remain active with short retry backoff, NOT 24h!
+            $isReview = $intent->cashState() === RefundStates::REVIEW
+                || $intent->projectionState() === RefundStates::NATIVE_REVIEW;
             $createdAt = (int) ($data['created_at'] ?? $ts);
 
-            if (!$historical && ($ts - $createdAt) > 86400) {
+            if (!$isReview && ($ts - $createdAt) > 86400) {
                 $changes['projection_state'] = RefundStates::NATIVE_REVIEW;
                 $changes['review_reason'] = 'refund_unresolved_over_24h';
-                $historical = true;
+                $isReview = true;
             }
 
             $delays = array(60, 120, 300, 900, 3600);
-            $delay = $historical ? 86400 : $delays[min($checks, count($delays) - 1)];
+            $delay = $isReview ? 86400 : $delays[min($checks, count($delays) - 1)];
             $this->save($intent, $changes, $ts + $delay);
         });
     }

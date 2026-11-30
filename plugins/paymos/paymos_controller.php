@@ -57,10 +57,10 @@ class PaymosController extends AppController
         if (is_string($parentClass) && method_exists($parentClass, 'preAction')) {
             parent::preAction();
         }
-        // Staff login + ACL on HTML pages: Blesta checks the staff group against the plugin
-        // permissions paymos.admin_connect / paymos.admin_refunds. JSON endpoints check the same
-        // permission in requireStaffAuth() and answer JSON 403 instead of a login redirect.
-        if (method_exists($this, 'requireLogin') && !$this->respondsWithJson() && $this->staffPermissionsActive()) {
+        // Staff login + ACL on HTML pages: ALWAYS enforce requireLogin() for non-JSON actions.
+        // Synchronize upgrade permissions first when registered so eligible admins keep access.
+        if (method_exists($this, 'requireLogin') && !$this->respondsWithJson()) {
+            $this->staffPermissionsActive();
             $this->requireLogin();
         }
         if (isset($this->view) && is_object($this->view)) {
@@ -114,6 +114,8 @@ class PaymosController extends AppController
 
     protected function requireStaffAuth(): void
     {
+        StaffPermissions::assertPrimaryCompany();
+
         if ($this->staffAuthenticator !== null) {
             if (call_user_func($this->staffAuthenticator) !== true) {
                 throw new \RuntimeException('paymos_admin_access_denied', 403);
@@ -132,7 +134,11 @@ class PaymosController extends AppController
             throw new \RuntimeException('paymos_admin_access_denied', 403);
         }
 
-        if ($this->staffPermissionsActive() && !StaffPermissions::staffMayUse((int) $staffId, $this->aclAlias())) {
+        if ($this->staffPermissionsActive()) {
+            if (!StaffPermissions::staffMayUse((int) $staffId, $this->aclAlias())) {
+                throw new \RuntimeException('paymos_admin_access_denied', 403);
+            }
+        } elseif (!StaffPermissions::staffHasBillingOrGatewayPrivilege((int) $staffId)) {
             throw new \RuntimeException('paymos_admin_access_denied', 403);
         }
     }
@@ -158,8 +164,9 @@ class PaymosController extends AppController
     }
 
     /**
-     * The staff permissions are enforced only after they were granted (see StaffPermissions):
-     * until then the pages keep the access staff had before the permissions existed.
+     * Whether plugin-specific staff permissions are active and enforced.
+     * Fails CLOSED (returns true) on any error or missing model; returns false ONLY when
+     * a clean DB/Blesta check explicitly confirmed the permission rows are not registered yet.
      */
     protected function staffPermissionsActive(): bool
     {
@@ -168,9 +175,10 @@ class PaymosController extends AppController
         }
 
         try {
-            $this->staffPermissionsActive = StaffPermissions::grantToAllStaffGroups($this->createCredentialStore());
+            $status = StaffPermissions::syncUpgradePermissions($this->createCredentialStore());
+            $this->staffPermissionsActive = ($status !== StaffPermissions::STATUS_UNREGISTERED);
         } catch (\Throwable $e) {
-            $this->staffPermissionsActive = false;
+            $this->staffPermissionsActive = true;
         }
 
         return $this->staffPermissionsActive;
@@ -185,12 +193,17 @@ class PaymosController extends AppController
         $provided = '';
         if (isset($post['_csrf_token']) && is_scalar($post['_csrf_token'])) {
             $provided = trim((string) $post['_csrf_token']);
-        } else {
+        }
+        if ($provided === '') {
             foreach ($headers as $name => $value) {
                 $normalized = strtolower(str_replace('_', '-', (string) $name));
+                $normalized = (string) preg_replace('/^(?:redirect-)+/', '', $normalized);
                 if (($normalized === 'x-csrf-token' || $normalized === 'http-x-csrf-token') && is_scalar($value)) {
-                    $provided = trim((string) $value);
-                    break;
+                    $trimmed = trim((string) $value);
+                    if ($trimmed !== '') {
+                        $provided = $trimmed;
+                        break;
+                    }
                 }
             }
         }
@@ -296,6 +309,7 @@ class PaymosController extends AppController
     {
         $keys = array(
             'paymos_admin_access_denied' => 'PaymosPlugin.error.access_denied',
+            'paymos_company_unsupported' => 'PaymosPlugin.error.company_unsupported',
             'paymos_csrf_invalid' => 'PaymosPlugin.error.csrf_invalid',
             'paymos_method_not_allowed' => 'PaymosPlugin.error.method_not_allowed',
             'paymos_invalid_action' => 'PaymosPlugin.error.invalid_action',
@@ -337,14 +351,48 @@ class PaymosController extends AppController
             }
         }
 
-        $host = isset($_SERVER['HTTP_HOST']) && is_scalar($_SERVER['HTTP_HOST']) ? trim((string) $_SERVER['HTTP_HOST']) : '';
-        if ($host !== '') {
-            $https = (!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off')
-                || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string) $_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https');
-            return ($https ? 'https://' : 'http://') . $host;
+        // Fallback strictly from Blesta's authoritative company hostname + WEBDIR.
+        // Never trust client-supplied HTTP_HOST or unverified X-Forwarded-Proto headers.
+        $hostname = '';
+        if (class_exists('Loader') && method_exists('Loader', 'loadModels')) {
+            try {
+                $hostObj = new \stdClass();
+                \Loader::loadModels($hostObj, array('Companies'));
+                if (isset($hostObj->Companies) && is_object($hostObj->Companies) && method_exists($hostObj->Companies, 'get')) {
+                    $company = $hostObj->Companies->get(StaffPermissions::companyId());
+                    if (is_object($company) && isset($company->hostname) && is_scalar($company->hostname)) {
+                        $rawHost = trim((string) $company->hostname);
+                        $rawHost = (string) preg_replace('#^https?://#i', '', $rawHost);
+                        $rawHost = rtrim($rawHost, '/');
+                        if ($rawHost !== ''
+                            && preg_match('/[\x00-\x1F\x7F\s@\/\\\\]/', $rawHost) !== 1) {
+                            $hostname = $rawHost;
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                $hostname = '';
+            }
         }
 
-        return '';
+        if ($hostname === '') {
+            return '';
+        }
+
+        $https = (!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off')
+            || (isset($_SERVER['SERVER_PORT']) && (int) $_SERVER['SERVER_PORT'] === 443);
+
+        $webPath = '';
+        if (defined('WEBDIR') && is_scalar(WEBDIR)) {
+            $rawWebDir = trim((string) WEBDIR);
+            $rawWebDir = (string) preg_replace('#/index\.php/?\z#i', '', $rawWebDir);
+            $rawWebDir = trim($rawWebDir, '/');
+            if ($rawWebDir !== '') {
+                $webPath = '/' . $rawWebDir;
+            }
+        }
+
+        return ($https ? 'https://' : 'http://') . $hostname . $webPath;
     }
 
     protected function resolveDbDriver(): DbDriverInterface
@@ -391,9 +439,7 @@ class PaymosController extends AppController
                 $host = new \stdClass();
                 \Loader::loadModels($host, array('GatewayManager'));
                 if (isset($host->GatewayManager) && method_exists($host->GatewayManager, 'getByClass')) {
-                    $companyId = class_exists('Configure') && method_exists('Configure', 'get')
-                        ? (int) (\Configure::get('Blesta.company_id') ?: 1)
-                        : 1;
+                    $companyId = StaffPermissions::companyId();
                     $gateways = $host->GatewayManager->getByClass('paymos', $companyId);
                     if (is_array($gateways) && isset($gateways[0]->meta) && is_array($gateways[0]->meta)) {
                         $meta = array();

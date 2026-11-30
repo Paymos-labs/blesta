@@ -13,3 +13,4 @@ $lang['PaymosPlugin.error.invalid_action'] = 'Неизвестное дейст�
 $lang['PaymosPlugin.permission.admin_main'] = 'Paymos';
 $lang['PaymosPlugin.permission.admin_connect'] = 'Подключение Paymos';
 $lang['PaymosPlugin.permission.admin_refunds'] = 'Возвраты Paymos';
+$lang['PaymosPlugin.error.company_unsupported'] = 'Paymos работает только с основной компанией Blesta (company_id = 1).';

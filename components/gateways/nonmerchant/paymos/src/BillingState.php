@@ -34,19 +34,36 @@ final class BillingState
         $currencyMismatch = false;
         $dueAmount = '0';
         $loadedCount = 0;
+        $hasMissing = false;
+        $hasVoided = false;
+        $companyMismatch = false;
 
         foreach ($ids as $id) {
             $invoice = call_user_func($loadInvoice, $id);
             if (!is_object($invoice)) {
                 $allPaid = false;
+                $hasMissing = true;
                 continue;
             }
             $loadedCount++;
 
-            $due = isset($invoice->due) ? AmountGuard::normalizeDecimal($invoice->due) : null;
-            $isClosed = !empty($invoice->date_closed) || ($due !== null && ($due === '0' || $due[0] === '-'));
-            if (!$isClosed) {
+            if (!StaffPermissions::invoiceBelongsToPrimaryCompany($invoice)) {
+                $companyMismatch = true;
                 $allPaid = false;
+            }
+
+            $invStatus = isset($invoice->status) && is_string($invoice->status)
+                ? strtolower(trim($invoice->status))
+                : '';
+            if (in_array($invStatus, array('void', 'draft'), true)) {
+                $hasVoided = true;
+                $allPaid = false;
+            } else {
+                $due = isset($invoice->due) ? AmountGuard::normalizeDecimal($invoice->due) : null;
+                $isClosed = !empty($invoice->date_closed) || ($due !== null && ($due === '0' || $due[0] === '-'));
+                if (!$isClosed) {
+                    $allPaid = false;
+                }
             }
 
             if (isset($invoice->currency) && is_string($invoice->currency)) {
@@ -69,13 +86,20 @@ final class BillingState
             }
         }
 
-        if ($loadedCount === 0) {
-            return array('deleted' => true, 'paid' => false);
+        if ($loadedCount === 0 || $hasMissing) {
+            return array(
+                'deleted' => true,
+                'voided' => $hasVoided,
+                'company_mismatch' => $companyMismatch,
+                'paid' => false,
+            );
         }
 
         if ($currencyMismatch) {
             return array(
                 'deleted' => false,
+                'voided' => $hasVoided,
+                'company_mismatch' => $companyMismatch,
                 'paid' => false,
                 'amount' => $dueAmount,
                 'currency' => self::CURRENCY_MISMATCH,
@@ -85,6 +109,8 @@ final class BillingState
         $normalizedDue = AmountGuard::normalizeDecimal($dueAmount);
         return array(
             'deleted' => false,
+            'voided' => $hasVoided,
+            'company_mismatch' => $companyMismatch,
             'paid' => $allPaid,
             'amount' => $normalizedDue !== null ? $normalizedDue : (string) ($snapshot['amount'] ?? ''),
             'currency' => $currency !== '' ? $currency : strtoupper(trim((string) ($snapshot['currency'] ?? ''))),

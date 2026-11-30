@@ -14,6 +14,9 @@ final class PdoDbDriver implements DbDriverInterface
     /** @var array<string, bool> */
     private $heldLocks = array();
 
+    /** @var int */
+    private $savepointCounter = 0;
+
     public function __construct(\PDO $pdo)
     {
         $this->pdo = $pdo;
@@ -200,27 +203,6 @@ final class PdoDbDriver implements DbDriverInterface
 
         $placeholders = implode(', ', array_fill(0, count($colNames), '?'));
         $colsSql = implode(', ', $colNames);
-        $normalizedDriver = strtolower(trim($driver));
-
-        if ($normalizedDriver === 'mysql') {
-            return 'INSERT IGNORE INTO ' . $table
-                . ' (' . $colsSql . ')'
-                . ' VALUES (' . $placeholders . ')';
-        }
-
-        if ($normalizedDriver === 'pgsql' || $normalizedDriver === 'sqlite') {
-            $conflictClause = ' ON CONFLICT DO NOTHING';
-            if ($conflictColumn !== null && trim($conflictColumn) !== '') {
-                $conflictCol = trim($conflictColumn);
-                self::assertIdentifier($conflictCol);
-                $conflictClause = ' ON CONFLICT (' . $conflictCol . ') DO NOTHING';
-            }
-
-            return 'INSERT INTO ' . $table
-                . ' (' . $colsSql . ')'
-                . ' VALUES (' . $placeholders . ')'
-                . $conflictClause;
-        }
 
         return 'INSERT INTO ' . $table
             . ' (' . $colsSql . ')'
@@ -246,18 +228,31 @@ final class PdoDbDriver implements DbDriverInterface
 
         $driver = $this->driverName();
         $sql = self::buildInsertUniqueSql($table, $colNames, $driver, $conflictColumn);
+        $useSavepoint = $this->inTransaction() && in_array($driver, array('mysql', 'pgsql', 'sqlite'), true);
+        $savepoint = null;
 
-        if (in_array($driver, array('mysql', 'pgsql', 'sqlite'), true)) {
-            $stmt = $this->pdo->prepare($sql);
-            $stmt->execute($values);
-            return (int) $stmt->rowCount() === 1;
+        if ($useSavepoint) {
+            $this->savepointCounter++;
+            $savepoint = 'paymos_iu_' . $this->savepointCounter;
+            $this->pdo->exec('SAVEPOINT ' . $savepoint);
         }
 
         try {
             $stmt = $this->pdo->prepare($sql);
             $stmt->execute($values);
+            if ($savepoint !== null) {
+                $this->pdo->exec('RELEASE SAVEPOINT ' . $savepoint);
+            }
             return true;
         } catch (\PDOException $e) {
+            if ($savepoint !== null) {
+                try {
+                    $this->pdo->exec('ROLLBACK TO SAVEPOINT ' . $savepoint);
+                    $this->pdo->exec('RELEASE SAVEPOINT ' . $savepoint);
+                } catch (\Throwable $rollbackErr) {
+                    // Preserve the original PDOException if savepoint cleanup fails.
+                }
+            }
             if (self::isUniqueViolation($e)) {
                 return false;
             }
@@ -359,11 +354,20 @@ final class PdoDbDriver implements DbDriverInterface
         }
 
         if ($sqlState === '23000' || $infoState === '23000') {
-            if (in_array($driverCode, array(1062, 19, 1555, 2067), true)) {
+            $message = strtolower($exception->getMessage());
+            if (strpos($message, 'not null') !== false
+                || strpos($message, 'foreign key') !== false
+                || strpos($message, 'check constraint') !== false) {
+                return false;
+            }
+            if (in_array($driverCode, array(1062, 1555, 2067), true)) {
                 return true;
             }
-            $message = strtolower($exception->getMessage());
-            if ($driverCode === 0 && (strpos($message, 'unique') !== false || strpos($message, 'duplicate') !== false || strpos($message, 'primary') !== false)) {
+            if (($driverCode === 19 || $driverCode === 0)
+                && (strpos($message, 'unique') !== false
+                    || strpos($message, 'duplicate') !== false
+                    || strpos($message, 'primary key') !== false
+                    || strpos($message, 'primary') !== false)) {
                 return true;
             }
         }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PaymosBlesta;
 
 use Paymos\ClientConfig;
+use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\CredentialSet;
 
 final class Config
@@ -77,7 +78,7 @@ final class Config
             );
         }
 
-        if (strlen($sanitized['button_text']) > self::MAX_BUTTON_TEXT_LENGTH) {
+        if (self::utf8Length($sanitized['button_text']) > self::MAX_BUTTON_TEXT_LENGTH) {
             $errors['button_text'] = array(
                 'code' => 'Paymos.!error.button_text.length',
                 'message' => 'Button text must be 100 characters or fewer.',
@@ -323,6 +324,99 @@ final class Config
         }
 
         return $normalized;
+    }
+
+    /**
+     * ISO 4217 minor-unit decimal places for a currency code.
+     */
+    public static function currencyDecimals(string $currency): int
+    {
+        $code = strtoupper(trim($currency));
+        static $zeroDecimals = array(
+            'BIF' => true, 'CLP' => true, 'DJF' => true, 'GNF' => true,
+            'ISK' => true, 'JPY' => true, 'KMF' => true, 'KRW' => true,
+            'PYG' => true, 'RWF' => true, 'UGX' => true, 'UYI' => true,
+            'VND' => true, 'VUV' => true, 'XAF' => true, 'XOF' => true, 'XPF' => true,
+        );
+        static $threeDecimals = array(
+            'BHD' => true, 'IQD' => true, 'JOD' => true, 'KWD' => true,
+            'LYD' => true, 'OMR' => true, 'TND' => true,
+        );
+
+        if (isset($zeroDecimals[$code])) {
+            return 0;
+        }
+        if (isset($threeDecimals[$code])) {
+            return 3;
+        }
+
+        return 2;
+    }
+
+    /**
+     * Round and normalize a decimal amount to the currency's ISO 4217 minor-unit precision
+     * using exact integer-string arithmetic (half-up, zero IEEE-754 float drift).
+     *
+     * @param float|int|string $amount
+     */
+    public static function formatAmountForCurrency($amount, string $currency): ?string
+    {
+        $normalized = AmountGuard::normalizeDecimal($amount);
+        if ($normalized === null) {
+            return null;
+        }
+
+        $decimals = self::currencyDecimals($currency);
+        $neg = $normalized[0] === '-';
+        $abs = $neg ? substr($normalized, 1) : $normalized;
+        $parts = explode('.', $abs, 2);
+        $intPart = $parts[0];
+        $fracPart = $parts[1] ?? '';
+
+        if (strlen($fracPart) <= $decimals) {
+            return $normalized;
+        }
+
+        $kept = $decimals > 0 ? substr($fracPart, 0, $decimals) : '';
+        $nextDigit = ord($fracPart[$decimals]) - 48;
+        $digits = $intPart . $kept;
+        if ($nextDigit >= 5) {
+            $carry = 1;
+            $chars = str_split($digits);
+            for ($i = count($chars) - 1; $i >= 0 && $carry > 0; $i--) {
+                $sum = (ord($chars[$i]) - 48) + $carry;
+                $chars[$i] = (string) ($sum % 10);
+                $carry = (int) floor($sum / 10);
+            }
+            $digits = ($carry > 0 ? '1' : '') . implode('', $chars);
+        }
+
+        if ($decimals > 0) {
+            if (strlen($digits) <= $decimals) {
+                $digits = str_pad($digits, $decimals + 1, '0', STR_PAD_LEFT);
+            }
+            $splitPos = strlen($digits) - $decimals;
+            $formatted = substr($digits, 0, $splitPos) . '.' . substr($digits, $splitPos);
+        } else {
+            $formatted = $digits;
+        }
+
+        return AmountGuard::normalizeDecimal(($neg ? '-' : '') . $formatted);
+    }
+
+    private static function utf8Length(string $value): int
+    {
+        if (function_exists('mb_strlen')) {
+            return mb_strlen($value, 'UTF-8');
+        }
+        if (function_exists('iconv_strlen')) {
+            $len = @iconv_strlen($value, 'UTF-8');
+            if (is_int($len)) {
+                return $len;
+            }
+        }
+        $count = @preg_match_all('/./us', $value);
+        return is_int($count) ? $count : strlen($value);
     }
 
     /**

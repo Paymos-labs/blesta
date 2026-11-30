@@ -13,3 +13,4 @@ $lang['PaymosPlugin.error.invalid_action'] = 'Unknown Connect action.';
 $lang['PaymosPlugin.permission.admin_main'] = 'Paymos';
 $lang['PaymosPlugin.permission.admin_connect'] = 'Connect Paymos';
 $lang['PaymosPlugin.permission.admin_refunds'] = 'Paymos Refunds';
+$lang['PaymosPlugin.error.company_unsupported'] = 'Paymos only supports the primary Blesta company (company_id = 1).';

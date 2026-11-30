@@ -1,5 +1,5 @@
 {
-  "version": "1.0.6",
+  "version": "1.0.7",
   "name": "Paymos.name",
   "description": "Paymos.description",
   "authors": [
@@ -31,8 +31,5 @@
     "INR"
   ],
   "signup_url": "https://paymos.io",
-  "logo": {
-    "light": "views/default/images/logo.svg",
-    "dark": "views/default/images/logo-dark.svg"
-  }
+  "logo": "views/default/images/logo.svg"
 }

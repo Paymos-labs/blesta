@@ -422,12 +422,15 @@ use Paymos\Plugin\InvoiceReplacementBlockedException;
 use Paymos\Plugin\RefundCandidateStoreInterface;
 use Paymos\Plugin\RefundIntentStoreInterface;
 use Paymos\Plugin\RefundStates;
+use PaymosBlesta\Autoloader;
+use PaymosBlesta\BillingState;
 use PaymosBlesta\CallbackProcessor;
 use PaymosBlesta\CheckoutService;
 use PaymosBlesta\Config;
 use PaymosBlesta\ConnectHandler;
 use PaymosBlesta\CredentialStore;
 use PaymosBlesta\DbDriverInterface;
+use PaymosBlesta\PdoDbDriver;
 use PaymosBlesta\PdoEventStore;
 use PaymosBlesta\Reconciler;
 use PaymosBlesta\RefundAdapter;
@@ -546,6 +549,14 @@ final class InMemoryDbDriver implements DbDriverInterface
                 if (!isset($this->tables[$m[1]])) {
                     $this->tables[$m[1]] = array();
                 }
+            }
+            return 0;
+        }
+
+        if (stripos($sql, 'DROP TABLE') === 0) {
+            if (preg_match('/DROP TABLE(?:\s+IF EXISTS)?\s+([a-zA-Z0-9_]+)/i', $sql, $m) === 1) {
+                $this->existingTables[$m[1]] = false;
+                $this->tables[$m[1]] = array();
             }
             return 0;
         }
@@ -1518,7 +1529,7 @@ runTest('4.2 Webhook holds manual_review on amount mismatch (400+release), guard
 
 // ── Group 5: Cron Reconciler & Companion PaymosPlugin ───────────────────────
 
-runTest('5.1 Reconciler sweeps missed 24h unpaid invoices, applies payment, and enforces 600s throttle', function () {
+runTest('5.1 Reconciler sweeps missed 24h unpaid invoices, applies payment, and enforces 540s throttle', function () {
     $db = new InMemoryDbDriver();
     $now = 1764050000;
     $clock = static function () use (&$now): int {
@@ -1601,10 +1612,10 @@ runTest('5.1 Reconciler sweeps missed 24h unpaid invoices, applies payment, and 
     // Run again 300s later -> throttled!
     $now += 300;
     $run2 = $plugin->cron(PaymosPlugin::CRON_KEY);
-    assertSame(false, $run2['reconcile']['ran'], 'Reconciler must throttle within 600s.');
+    assertSame(false, $run2['reconcile']['ran'], 'Reconciler must throttle within 540s.');
 
-    // Run after +600s -> allowed again, 0 unpaid left (no double credit)
-    $now += 301;
+    // Run after +540s -> allowed again, 0 unpaid left (no double credit)
+    $now += 250;
     $run3 = $plugin->cron(PaymosPlugin::CRON_KEY);
     assertSame(true, $run3['reconcile']['ran']);
     assertSame(0, $run3['reconcile']['applied']);
@@ -1780,7 +1791,11 @@ runTest('5.2 R1/R8: PaymosPlugin::cron() uses live Invoices/GatewayManager model
         assertSame(42, $addedTransactions[0]['gateway_id'], 'Transactions::add MUST include resolved gateway_id for Paymos.');
         assertSame('0xtx510', $addedTransactions[0]['transaction_id']);
         assertSame(1, count($appliedLinks));
-        assertSame(SnapshotStore::STATUS_BLESTA_INVOICE_MISSING, $snapshots->findByExternalOrderId('blesta_inv_512_r0')['status'], 'Deleted Blesta invoice must transition to blesta_invoice_missing.');
+        $snap512 = $snapshots->findByExternalOrderId('blesta_inv_512_r0');
+        $meta512 = SnapshotStore::decodeMeta($snap512['payload_meta'] ?? null);
+        assertSame('paid', $snap512['status'], 'Paid crypto payment for deleted Blesta invoice must record paid status for manual review, never silently drop.');
+        assertSame(true, $meta512['manual_review'] ?? null, 'Paid deleted Blesta invoice must flag manual_review.');
+        assertSame('blesta_invoice_deleted', $meta512['manual_review_reason'] ?? null);
         assertSame('awaiting_payment', $snapshots->findByExternalOrderId('blesta_inv_514_r0')['status'], 'Mismatched is_test must be rejected by Reconciler.');
         assertSame('awaiting_payment', $snapshots->findByExternalOrderId('blesta_inv_515_r0')['status'], 'Empty API fields must be rejected by Reconciler.');
     } finally {
@@ -2587,11 +2602,10 @@ runTest('7.3 PHP syntax lint (php -l) passes across all Blesta PHP and PDT files
 });
 
 runTest('7.4 Blesta 6.0.5 live compatibility: non-static Form CSRF, transactions.message marker, logos, and AdminRefunds MVC', function () use ($pluginRoot, $gatewayRoot, $companionRoot) {
-    // #B-3: Both gateway and companion plugin bundle light/dark SVG + PNG logos and declare Blesta 6.0 config.json logo/icon
+    // #B-3: Both gateway and companion plugin bundle light/dark SVG + PNG logos and declare Blesta 5+6 string logo
     foreach (array($gatewayRoot, $companionRoot) as $dir) {
         $cfg = json_decode((string) file_get_contents($dir . DIRECTORY_SEPARATOR . 'config.json'), true);
-        assertSame('views/default/images/logo.svg', $cfg['logo']['light'] ?? null, 'Missing light logo in ' . $dir);
-        assertSame('views/default/images/logo-dark.svg', $cfg['logo']['dark'] ?? null, 'Missing dark logo in ' . $dir);
+        assertSame('views/default/images/logo.svg', $cfg['logo'] ?? null, 'config.json logo must be a Blesta 5+6 compatible string in ' . $dir);
         foreach (array('logo.svg', 'logo-dark.svg', 'logo.png') as $img) {
             $imgPath = $dir . DIRECTORY_SEPARATOR . 'views' . DIRECTORY_SEPARATOR . 'default' . DIRECTORY_SEPARATOR . 'images' . DIRECTORY_SEPARATOR . $img;
             assertTrue(is_file($imgPath) && filesize($imgPath) > 100, 'Missing or empty brand asset: ' . $imgPath);
@@ -2694,7 +2708,7 @@ class Loader {
                     $out = [];
                     foreach (Loader::$txStore as $t) {
                         if ($clientId !== null && (int) $t->client_id !== $clientId) continue;
-                        if ($status !== null && (string) $t->status !== $status) continue;
+                        if ($status !== null && $status !== 'all' && (string) $t->status !== $status) continue;
                         $out[] = $t;
                     }
                     return $out;
@@ -4064,13 +4078,16 @@ runTest('9.1 R-plugins-01: installs of 1.0.0 still find a no-op injectAdminHelpe
     }
 });
 
-runTest('9.2 R-plugins-02: no staff group loses Paymos access on upgrade; the ACL turns on only once the permissions are granted', function () {
+runTest('9.2 R-plugins-02: upgrade grants Paymos permissions only to billing/gateway staff groups and preAction always enforces requireLogin()', function () {
     $prev = Loader::$models;
     $prevSession = $_SESSION ?? null;
     $_SESSION['blesta_staff_id'] = 7;
     try {
-        // Permissions not registered yet when upgrade() runs: nothing granted, nothing marked, no lockout.
+        // Permissions not registered yet when upgrade() runs: nothing granted, nothing marked, requireLogin() still runs.
         $acl = new FakeBlestaAcl();
+        // Groups 3 (admin_company_gateways) and 4 (admin_clients) qualify; group 5 (read-only/support) does NOT.
+        $acl->allowed['staff_group_3|admin_company_gateways'] = true;
+        $acl->allowed['staff_group_4|admin_clients'] = true;
         $acl->install();
         $acl->permissionsRegistered = false;
         $db = new InMemoryDbDriver();
@@ -4079,16 +4096,17 @@ runTest('9.2 R-plugins-02: no staff group loses Paymos access on upgrade; the AC
         $plugin->upgrade('1.0.4', 12);
         assertSame(false, StaffPermissions::isGranted(new CredentialStore($db)), 'Nothing was granted, so nothing may be marked.');
 
-        AppController::$aclCheck = static fn (string $aco): bool => !empty($acl->allowed['staff_group_3|' . $aco]);
+        // In real Blesta, unregistered plugin permissions do not deny login; requireLogin() MUST still execute!
+        AppController::$aclCheck = static fn (string $aco): bool => !$acl->permissionsRegistered || !empty($acl->allowed['staff_group_3|' . $aco]);
         $page = new AdminRefunds();
         $page->setDbDriver($db);
         $page->plugin = 'paymos';
         $page->controller = 'admin_refunds';
         $page->action = 'index';
         $page->preAction();
-        assertSame(0, $page->requireLoginCalls, 'While the permissions cannot be granted the page keeps its earlier access.');
+        assertSame(1, $page->requireLoginCalls, 'preAction() MUST ALWAYS call requireLogin() for non-JSON pages even pre-upgrade.');
 
-        // Blesta registered them later: the next admin request grants every staff group, then enforces.
+        // Blesta registered them later: the next admin request grants ONLY qualifying groups (3, 4), NEVER group 5!
         $acl->permissionsRegistered = true;
         $page2 = new AdminRefunds();
         $page2->setDbDriver($db);
@@ -4096,19 +4114,21 @@ runTest('9.2 R-plugins-02: no staff group loses Paymos access on upgrade; the AC
         $page2->controller = 'admin_refunds';
         $page2->action = 'index';
         $page2->preAction();
-        assertSame(array(array(3, 12), array(4, 12), array(5, 12)), $acl->grants, 'Every staff group that could open Paymos before keeps it.');
+        assertSame(array(array(3, 12), array(4, 12)), $acl->grants, 'Only billing/gateway staff groups (3, 4) may be granted on upgrade; support group 5 excluded.');
         assertSame(true, StaffPermissions::isGranted(new CredentialStore($db)));
         assertSame(1, $page2->requireLoginCalls);
 
         // Permissions registered before upgrade() (Blesta 5/6 order): granted during upgrade, once.
         $acl2 = new FakeBlestaAcl();
+        $acl2->allowed['staff_group_3|admin_company_gateways'] = true;
+        $acl2->allowed['staff_group_4|admin_billing'] = true;
         $acl2->install();
         $db2 = new InMemoryDbDriver();
         $plugin2 = new PaymosPlugin();
         $plugin2->setDbDriver($db2);
         $plugin2->upgrade('1.0.4', 12);
         $plugin2->upgrade('1.0.5', 12);
-        assertSame(array(array(3, 12), array(4, 12), array(5, 12)), $acl2->grants, 'Granted once; later upgrades keep staff group settings.');
+        assertSame(array(array(3, 12), array(4, 12)), $acl2->grants, 'Granted once to eligible groups only; later upgrades keep staff group settings.');
     } finally {
         AppController::$aclCheck = null;
         Loader::$models = $prev;
@@ -4408,6 +4428,1740 @@ runTest('9.7 R-plugins-08: a staff group without the permission gets JSON 403 on
             $_SESSION = $prevSession;
         }
     }
+});
+
+// ── Group 10: Real SQLite PDO & PdoDbDriver Conformance Tests ───────────────
+
+runTest('10.1 Real SQLite PDO: PdoDbDriver DDL, insertUnique (duplicate vs non-duplicate error), SAVEPOINT inside tx, locks, inTransaction, rowCount, and full stores', function () use ($gatewayRoot) {
+    $sqliteScript = <<<'PHP'
+declare(strict_types=1);
+$gatewayRoot = $argv[1];
+require_once $gatewayRoot . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Autoloader.php';
+\PaymosBlesta\Autoloader::register();
+
+use PaymosBlesta\CredentialStore;
+use PaymosBlesta\PdoDbDriver;
+use PaymosBlesta\PdoEventStore;
+use PaymosBlesta\RefundIntentStore;
+use PaymosBlesta\SnapshotStore;
+
+$fail = static function (string $msg): void {
+    fwrite(STDERR, $msg . "\n");
+    exit(1);
+};
+$eq = static function ($expected, $actual, string $msg = '') use ($fail): void {
+    if ($expected !== $actual) {
+        $fail(($msg !== '' ? $msg . ': ' : '') . 'Expected ' . var_export($expected, true) . ', got ' . var_export($actual, true));
+    }
+};
+
+$pdo = new \PDO('sqlite::memory:');
+$driver = new PdoDbDriver($pdo);
+$eq('sqlite', $driver->driverName(), 'driverName');
+$eq(false, $driver->inTransaction(), 'initial inTransaction');
+$eq(false, $driver->tableExists('paymos_test_items'), 'table should not exist before DDL');
+
+// DDL + tableExists + execute/rowCount
+$driver->execute('CREATE TABLE paymos_test_items (id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, qty INTEGER NOT NULL CHECK (qty >= 0))');
+$eq(true, $driver->tableExists('paymos_test_items'), 'table should exist after DDL');
+
+// insertUnique happy path + PK duplicate returns false
+$eq(true, $driver->insertUnique('paymos_test_items', array('id' => 'a', 'code' => 'C1', 'qty' => 5), 'id'), 'first insert');
+$eq(false, $driver->insertUnique('paymos_test_items', array('id' => 'a', 'code' => 'C2', 'qty' => 5), 'id'), 'PK duplicate returns false');
+$eq(false, $driver->insertUnique('paymos_test_items', array('id' => 'b', 'code' => 'C1', 'qty' => 5), 'id'), 'secondary UNIQUE duplicate returns false');
+
+// insertUnique MUST rethrow non-duplicate errors (NOT NULL, CHECK) instead of masking them as duplicate
+$notNullThrew = false;
+try {
+    $driver->insertUnique('paymos_test_items', array('id' => 'c', 'code' => null, 'qty' => 5), 'id');
+} catch (\PDOException $e) {
+    $notNullThrew = true;
+}
+$eq(true, $notNullThrew, 'NOT NULL violation must rethrow PDOException');
+
+$checkThrew = false;
+try {
+    $driver->insertUnique('paymos_test_items', array('id' => 'd', 'code' => 'C4', 'qty' => -1), 'id');
+} catch (\PDOException $e) {
+    $checkThrew = true;
+}
+$eq(true, $checkThrew, 'CHECK violation must rethrow PDOException');
+
+// SAVEPOINT inside transaction: duplicate returns false without aborting outer transaction; non-duplicate rethrows
+$driver->beginTransaction();
+$eq(true, $driver->inTransaction(), 'inTransaction after beginTransaction');
+$eq(true, $driver->insertUnique('paymos_test_items', array('id' => 'tx1', 'code' => 'TX1', 'qty' => 1), 'id'), 'tx insert 1');
+$eq(false, $driver->insertUnique('paymos_test_items', array('id' => 'tx1', 'code' => 'TX2', 'qty' => 1), 'id'), 'tx duplicate returns false');
+$txNotNullThrew = false;
+try {
+    $driver->insertUnique('paymos_test_items', array('id' => 'tx2', 'code' => null, 'qty' => 1), 'id');
+} catch (\PDOException $e) {
+    $txNotNullThrew = true;
+}
+$eq(true, $txNotNullThrew, 'tx NOT NULL violation must rethrow');
+$eq(true, $driver->insertUnique('paymos_test_items', array('id' => 'tx3', 'code' => 'TX3', 'qty' => 3), 'id'), 'outer tx still usable after savepoint rollback');
+$eq(true, $driver->commit(), 'outer tx commit succeeds');
+$eq(false, $driver->inTransaction(), 'inTransaction false after commit');
+
+// rowCount via execute + casUpdate + fetchOne + fetchAll + deleteExpired
+$eq(1, $driver->casUpdate('paymos_test_items', array('qty' => 10), array('id' => 'tx3', 'qty' => 3)), 'casUpdate match');
+$eq(0, $driver->casUpdate('paymos_test_items', array('qty' => 20), array('id' => 'tx3', 'qty' => 3)), 'casUpdate stale miss');
+$row = $driver->fetchOne('SELECT * FROM paymos_test_items WHERE id = ?', array('tx3'));
+$eq('10', (string) ($row['qty'] ?? ''), 'casUpdate applied');
+$eq(3, count($driver->fetchAll('SELECT * FROM paymos_test_items')), 'fetchAll row count');
+$eq(1, $driver->execute('DELETE FROM paymos_test_items WHERE id = ?', array('tx1')), 'execute rowCount');
+$eq(1, $driver->deleteExpired('paymos_test_items', 'qty', 6, 10), 'deleteExpired deletes qty < 6');
+
+// Advisory lock lifecycle
+$eq(true, $driver->acquireNamedLock('paymos-sqlite-lock', 1), 'acquireNamedLock');
+$eq(true, $driver->isNamedLockOwned('paymos-sqlite-lock'), 'isNamedLockOwned true');
+$driver->releaseNamedLock('paymos-sqlite-lock');
+$eq(false, $driver->isNamedLockOwned('paymos-sqlite-lock'), 'isNamedLockOwned false after release');
+
+// Full stores end-to-end on real SQLite PDO (DDL, optimistic CAS updateMetaFlag, purgeOperationalStorage)
+$now = 1765000000;
+$clock = static fn (): int => $now;
+$cred = new CredentialStore($driver, static fn (): string => 'sqlite-test-system-key-32-bytes-minimum!', $clock);
+$cred->ensureSchema();
+$cred->putSetting('k1', 'v1');
+$eq('v1', $cred->getSetting('k1'), 'CredentialStore SQLite roundtrip');
+
+$ev = new PdoEventStore($driver, $clock);
+$ev->ensureSchema();
+$eq(true, $ev->remember('evt_sq_1', 3600), 'PdoEventStore remember');
+$eq(false, $ev->isCommitted('evt_sq_1'), 'uncommitted');
+$eq(true, $ev->commit('evt_sq_1'), 'commit');
+$eq(true, $ev->isCommitted('evt_sq_1'), 'committed');
+
+$snaps = new SnapshotStore($driver, $clock);
+$snaps->ensureSchema();
+$eq(true, $snaps->insertIntent(array(
+    'external_order_id' => 'blesta_inv_999_r0',
+    'paymos_invoice_id' => 'pending:blesta_inv_999_r0',
+    'platform_ref' => 'inv_999',
+    'blesta_invoice_id' => 999,
+    'client_id' => '1',
+    'amount' => '10',
+    'currency' => 'USD',
+    'environment' => 'sandbox',
+    'project_id' => 'prj_sq',
+    'payment_url' => '',
+    'status' => 'creating',
+)), 'SnapshotStore insertIntent');
+$eq(false, $snaps->insertIntent(array(
+    'external_order_id' => 'blesta_inv_999_r0',
+    'paymos_invoice_id' => 'pending:blesta_inv_999_r0',
+    'platform_ref' => 'inv_999',
+    'amount' => '99',
+    'currency' => 'USD',
+    'environment' => 'sandbox',
+    'project_id' => 'prj_sq',
+)), 'duplicate insertIntent returns false');
+$eq(true, $snaps->bindCreatedInvoice('blesta_inv_999_r0', 'pending:blesta_inv_999_r0', 'inv_sq_999', 'https://checkout.paymos.io/inv/inv_sq_999', 'awaiting_client', null), 'CAS bind succeeds');
+$snaps->updateMetaFlag('blesta_inv_999_r0', 'flag_a', true);
+$snaps->updateMetaFlag('blesta_inv_999_r0', 'flag_b', 'ok');
+$loadedMeta = SnapshotStore::decodeMeta($snaps->findByExternalOrderId('blesta_inv_999_r0')['payload_meta']);
+$eq(true, $loadedMeta['flag_a'] ?? null, 'CAS meta flag_a');
+$eq('ok', $loadedMeta['flag_b'] ?? null, 'CAS meta flag_b');
+
+$refStore = new RefundIntentStore($driver, $cred, $clock);
+$refStore->ensureSchema();
+$eq(true, $driver->tableExists(RefundIntentStore::TABLE), 'refund intents table');
+$eq(true, $driver->tableExists(RefundIntentStore::EXTERNAL_TABLE), 'refund external table');
+
+CredentialStore::purgeOperationalStorage($driver);
+$eq(false, $driver->tableExists(CredentialStore::TABLE), 'settings table dropped on purge');
+$eq(false, $driver->tableExists(PdoEventStore::TABLE), 'webhook events table dropped on purge');
+$eq(true, $driver->tableExists(SnapshotStore::TABLE), 'snapshots table preserved on purge');
+
+echo "SQLITE_OK";
+PHP;
+
+    $tmp = tempnam(sys_get_temp_dir(), 'blesta_sqlite_');
+    file_put_contents($tmp, "<?php\n" . $sqliteScript);
+    $args = in_array('sqlite', \PDO::getAvailableDrivers(), true)
+        ? escapeshellarg($tmp) . ' ' . escapeshellarg($gatewayRoot)
+        : '-d extension=pdo_sqlite ' . escapeshellarg($tmp) . ' ' . escapeshellarg($gatewayRoot);
+    $out = array();
+    $code = 0;
+    exec(escapeshellarg(PHP_BINARY) . ' ' . $args . ' 2>&1', $out, $code);
+    @unlink($tmp);
+    assertSame(0, $code, 'Real SQLite PDO test failed: ' . implode("\n", $out));
+    assertSame('SQLITE_OK', trim(implode('', $out)));
+});
+
+runTest('10.2 Bug #19: PdoDbDriver::buildInsertUniqueSql() never emits INSERT IGNORE; MySQL 1062 returns false while non-duplicate 1048 rethrows', function () {
+    $sql = PdoDbDriver::buildInsertUniqueSql('paymos_settings', array('setting_key', 'setting_value'), 'mysql', 'setting_key');
+    assertTrue(stripos($sql, 'IGNORE') === false, 'MySQL insertUnique MUST NOT use INSERT IGNORE: ' . $sql);
+    assertSame('INSERT INTO paymos_settings (setting_key, setting_value) VALUES (?, ?)', $sql);
+
+    // Verify PdoDbDriver::isUniqueViolation() classification directly
+    $dupMysql = new \PDOException('SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry');
+    $dupMysql->errorInfo = array('23000', 1062, 'Duplicate entry');
+    assertSame(true, PdoDbDriver::isUniqueViolation($dupMysql), 'MySQL 1062 is unique violation.');
+
+    $notNullMysql = new \PDOException("SQLSTATE[23000]: Integrity constraint violation: 1048 Column 'setting_value' cannot be null");
+    $notNullMysql->errorInfo = array('23000', 1048, "Column 'setting_value' cannot be null");
+    assertSame(false, PdoDbDriver::isUniqueViolation($notNullMysql), 'MySQL 1048 NOT NULL must NOT be treated as unique violation.');
+
+    $notNullSqlite = new \PDOException('SQLSTATE[23000]: Integrity constraint violation: 19 NOT NULL constraint failed: paymos_settings.primary_col');
+    $notNullSqlite->errorInfo = array('23000', 19, 'NOT NULL constraint failed: paymos_settings.primary_col');
+    assertSame(false, PdoDbDriver::isUniqueViolation($notNullSqlite), 'SQLite 19 NOT NULL must NOT be treated as unique violation.');
+
+    $dupSqlite = new \PDOException('SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: paymos_settings.setting_key');
+    $dupSqlite->errorInfo = array('23000', 19, 'UNIQUE constraint failed: paymos_settings.setting_key');
+    assertSame(true, PdoDbDriver::isUniqueViolation($dupSqlite), 'SQLite 19 UNIQUE constraint failed is unique violation.');
+
+    $fkMysql = new \PDOException('SQLSTATE[23000]: Integrity constraint violation: 1452 Cannot add or update a child row: a foreign key constraint fails');
+    $fkMysql->errorInfo = array('23000', 1452, 'Cannot add or update a child row: a foreign key constraint fails');
+    assertSame(false, PdoDbDriver::isUniqueViolation($fkMysql), 'MySQL 1452 FK error must NOT be treated as unique violation.');
+});
+
+// ── Group 11: Audit Bug Fixes Regression Suite (Bugs #1 - #28) ──────────────
+
+runTest('11.1 Bug #1: Committed webhook + Blesta failure replays on same event_id retry and recovers via cron Reconciler', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765010000;
+    $clock = static function () use (&$now): int { return $now; };
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+    $eventStore = new PdoEventStore($db, $clock);
+
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1101_r0',
+        'paymos_invoice_id' => 'inv_bug1_1101',
+        'platform_ref' => 'inv_1101',
+        'blesta_invoice_id' => 1101,
+        'payload_meta' => json_encode(array('invoices' => array(array('id' => 1101, 'amount' => '45')))),
+        'amount' => '45',
+        'status' => 'awaiting_payment',
+        'created_at' => $now - 100,
+    ));
+
+    $paid = sandboxInvoice('inv_bug1_1101', 'blesta_inv_1101_r0', 'paid', '45', array('payment' => array('tx_hash' => '0xbug1_1101')));
+    $transport = new SpyTransport(static fn (): HttpResponse => jsonResponse(200, $paid));
+    $blestaHoldsTx = false;
+
+    $processor = new CallbackProcessor(
+        $config,
+        $snapshots,
+        $eventStore,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport),
+        static fn (): array => array('paid' => false, 'amount' => '45', 'currency' => 'USD'),
+        null,
+        null,
+        $clock,
+        null,
+        null,
+        static function (string $txId) use (&$blestaHoldsTx): ?bool { return $blestaHoldsTx; }
+    );
+
+    // 1. First webhook commits event_id and returns transaction, but simulate Blesta failing to persist it!
+    $body = invoiceWebhook('evt_bug1_same_id', 'invoice.paid', $paid, $now);
+    $first = $processor->handle($body, signWebhook($body, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(200, $first['http_status']);
+    assertSame('0xbug1_1101', $first['transaction']['transaction_id'] ?? null);
+    assertSame(true, $eventStore->isCommitted('evt_bug1_same_id'), 'Event is committed.');
+
+    // 2. Paymos retries with the EXACT SAME event_id while Blesta still lacks the transaction -> MUST replay!
+    $now += 30;
+    $retry = $processor->handle($body, signWebhook($body, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(200, $retry['http_status']);
+    assertSame(true, $retry['duplicate']);
+    assertSame('0xbug1_1101', $retry['transaction']['transaction_id'] ?? null, 'Same event_id retry MUST replay transaction when Blesta does not hold it.');
+
+    // 3. Suppose webhook retries never succeed; cron Reconciler picks up paid-unconfirmed snapshot and books it!
+    $appliedByCron = array();
+    $cronProcessor = new CallbackProcessor(
+        $config,
+        $snapshots,
+        $eventStore,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport),
+        static fn (): array => array('paid' => false, 'amount' => '45', 'currency' => 'USD'),
+        null,
+        function (array $tx) use (&$appliedByCron, &$blestaHoldsTx): void {
+            $appliedByCron[] = $tx;
+            $blestaHoldsTx = true;
+        },
+        $clock,
+        null,
+        null,
+        static function (string $txId) use (&$blestaHoldsTx): ?bool { return $blestaHoldsTx; }
+    );
+    $reconciler = new Reconciler($config, $credStore, $snapshots, $cronProcessor, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), $clock);
+    $cronRes = $reconciler->run($now, true);
+    assertSame(1, $cronRes['applied'], 'Cron Reconciler must recover paid unconfirmed snapshot.');
+    assertSame(1, count($appliedByCron));
+    assertSame('0xbug1_1101', $appliedByCron[0]['transaction_id']);
+
+    // 4. Now that blesta_transaction_confirmed is true, another same-event_id retry returns duplicate with transaction=null.
+    $now += 30;
+    $after = $processor->handle($body, signWebhook($body, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(200, $after['http_status']);
+    assertSame(null, $after['transaction'], 'Once confirmed in Blesta, duplicate webhook must NOT replay.');
+});
+
+runTest('11.2 Bug #2: Checkout lock serialization, insert-only intent, and CAS bindCreatedInvoice prevent snapshot corruption', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765020000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+
+    // 1. Contended checkout lock throws EventInProgressException instead of racing
+    $lockName = 'paymos-blesta-checkout:' . substr(hash('sha256', 'inv_1102'), 0, 40);
+    $db->externallyHeldLocks[$lockName] = true;
+    $checkout = new CheckoutService($config, $snapshots, null, null, $clock);
+    assertThrows(EventInProgressException::class, static fn () => $checkout->createCheckout('9', '25.00', 'USD', array(array('id' => 1102, 'amount' => '25.00'))));
+    unset($db->externallyHeldLocks[$lockName]);
+
+    // 2. Final/paid snapshot cannot be overwritten by SnapshotStore::save() or bindCreatedInvoice()
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1103_r0',
+        'paymos_invoice_id' => 'inv_paid_1103',
+        'platform_ref' => 'inv_1103',
+        'blesta_invoice_id' => 1103,
+        'amount' => '30',
+        'transaction_id' => '0xtx1103',
+        'status' => 'paid',
+        'final_status' => 'paid',
+    ));
+    $snapshots->save(array(
+        'external_order_id' => 'blesta_inv_1103_r0',
+        'paymos_invoice_id' => 'pending:blesta_inv_1103_r0',
+        'platform_ref' => 'inv_1103',
+        'amount' => '30',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_blesta_001',
+        'status' => CheckoutService::STATUS_CREATING,
+    ));
+    $preserved = $snapshots->findByExternalOrderId('blesta_inv_1103_r0');
+    assertSame('inv_paid_1103', $preserved['paymos_invoice_id'], 'Paid snapshot must never be clobbered back to pending.');
+    assertSame('paid', $preserved['final_status']);
+    assertSame('0xtx1103', $preserved['transaction_id']);
+
+    // 3. bindCreatedInvoice CAS fails when a concurrent request/webhook already bound or finalized the row
+    $bound = $snapshots->bindCreatedInvoice('blesta_inv_1103_r0', 'pending:blesta_inv_1103_r0', 'inv_overwrite', 'https://checkout.paymos.io/inv/inv_overwrite', 'created', null);
+    assertSame(false, $bound, 'CAS bind must reject already-bound/final row.');
+    assertSame('inv_paid_1103', $snapshots->findByExternalOrderId('blesta_inv_1103_r0')['paymos_invoice_id']);
+});
+
+runTest('11.3 Bug #3: Multi-company isolation (company_id = 2) fails closed across Gateway, AdminConnect, AdminRefunds, Cron, and invoice ownership', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765030000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $snapshots = new SnapshotStore($db, $clock);
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1104_r0',
+        'paymos_invoice_id' => 'inv_c1_1104',
+        'platform_ref' => 'inv_1104',
+        'blesta_invoice_id' => 1104,
+        'client_id' => '15',
+        'amount' => '50',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'transaction_id' => '0xc1_1104',
+    ));
+
+    $prevCompany = Configure::get('Blesta.company_id');
+    $prevModels = Loader::$models;
+    try {
+        Configure::set('Blesta.company_id', '2');
+        assertSame(2, StaffPermissions::companyId());
+        assertSame(false, StaffPermissions::isPrimaryCompany());
+
+        // Paymos gateway under company_id = 2
+        $gw = new Paymos();
+        $gw->setDbDriver($db);
+        $gw->setClock($clock);
+        $gw->setMeta(array('mode' => 'sandbox'));
+
+        $settingsHtml = $gw->getSettings(array('mode' => 'sandbox'));
+        assertTrue(strpos($settingsHtml, 'paymos-company-unsupported') !== false, 'Company 2 settings must show unsupported alert.');
+        assertTrue(strpos($settingsHtml, 'disabled="disabled"') !== false, 'Company 2 connect button must be disabled.');
+        assertTrue(strpos($settingsHtml, Language::_('Paymos.connection.connected', true)) === false, 'Company 2 must NOT display Company 1 connected state.');
+
+        $gw->editSettings(array('mode' => 'live', 'button_text' => 'Pay'));
+        assertTrue(is_array($gw->errors()) && isset($gw->errors()['company']['unsupported']), 'Company 2 editSettings must set error.');
+
+        $gw2 = new Paymos();
+        $gw2->setDbDriver($db);
+        $gw2->setClock($clock);
+        $gw2->setMeta(array('mode' => 'sandbox'));
+        assertSame('', $gw2->buildProcess(array('client_id' => '15'), '50.00', array(array('id' => 1104, 'amount' => '50.00'))), 'Company 2 buildProcess must fail closed.');
+        assertTrue(is_array($gw2->errors()) && isset($gw2->errors()['company']['unsupported']));
+
+        $gw3 = new Paymos();
+        $gw3->setDbDriver($db);
+        $gw3->setClock($clock);
+        $gw3->setMeta(array('mode' => 'sandbox'));
+        assertSame(null, $gw3->validate(array(), array()), 'Company 2 validate must deny.');
+        assertSame(403, $gw3->getLastHttpStatus());
+        assertSame('company_unsupported', $gw3->getLastWebhookResult()['status'] ?? null);
+
+        $succ = $gw3->success(array('external_order_id' => 'blesta_inv_1104_r0', 'client_id' => '15'), array());
+        assertSame(null, $succ['reference_id'], 'Company 2 success() must not leak Company 1 snapshot.');
+
+        $gw4 = new Paymos();
+        $gw4->setDbDriver($db);
+        $gw4->setClock($clock);
+        $gw4->setMeta(array('mode' => 'sandbox'));
+        assertSame(null, $gw4->refund('inv_c1_1104', '0xc1_1104', '50'), 'Company 2 refund() must deny.');
+        assertTrue(is_array($gw4->errors()) && isset($gw4->errors()['company']['unsupported']));
+
+        // AdminConnect under company_id = 2 -> 403
+        $connect = new AdminConnect();
+        $connect->setDbDriver($db);
+        $connect->setStaffAuthenticator(static fn (): bool => true);
+        $connect->setCsrfVerifier(static fn (): bool => true);
+        $connRes = $connect->handleRequest('POST', array('action' => 'start', '_csrf_token' => 'ok'));
+        assertSame(403, $connRes['http_status']);
+        assertSame('paymos_company_unsupported', $connRes['body']['reason'] ?? null);
+
+        // AdminRefunds index/panel/submit under company_id = 2 -> 403 and zero Company 1 leakage
+        $refunds = new AdminRefunds();
+        $refunds->setDbDriver($db);
+        $refunds->setStaffAuthenticator(static fn (): bool => true);
+        $refunds->setCsrfVerifier(static fn (): bool => true);
+        $idx = $refunds->handleIndexPage(0);
+        assertSame(403, $idx['http_status']);
+        assertTrue(strpos($idx['html'], '1104') === false, 'Company 2 must not see Company 1 paid invoices.');
+        $pan = $refunds->handlePanelRequest(1104);
+        assertSame(403, $pan['http_status']);
+        assertSame('paymos_company_unsupported', $pan['body']['reason'] ?? null);
+        $sub = $refunds->handleSubmitRequest('POST', array('_csrf_token' => 'ok', 'invoice_id' => '1104', 'mode' => 'full', 'request_token' => CredentialStore::uuidV4()));
+        assertSame(403, $sub['http_status']);
+        assertSame('paymos_company_unsupported', $sub['body']['reason'] ?? null);
+
+        // PaymosPlugin::cron() under company_id = 2 -> no-op with warning log
+        $plugin = new PaymosPlugin();
+        $plugin->setDbDriver($db);
+        $plugin->setClock($clock);
+        $cronRes = $plugin->cron(PaymosPlugin::CRON_KEY);
+        assertSame(null, $cronRes['reconcile']);
+        assertSame(false, $cronRes['refunds_ran']);
+        $warned = array_filter($plugin->getLogs(), static fn (array $l): bool => $l['event'] === 'cron.company_unsupported');
+        assertSame(1, count($warned));
+
+        // Company 1 context but invoice owned by Company 2 -> denied in buildProcess & BillingState
+        Configure::set('Blesta.company_id', '1');
+        Loader::$models['Invoices'] = new class {
+            public function get(int $id) {
+                return (object) array('id' => $id, 'client_id' => 99, 'company_id' => 2, 'status' => 'active', 'due' => '50', 'total' => '50', 'currency' => 'USD');
+            }
+        };
+        $gwOwn = new Paymos();
+        $gwOwn->setDbDriver($db);
+        $gwOwn->setClock($clock);
+        $gwOwn->setMeta(array('mode' => 'sandbox'));
+        assertSame('', $gwOwn->buildProcess(array('client_id' => '99'), '50', array(array('id' => 2201, 'amount' => '50'))), 'Cross-company invoice must be blocked at checkout.');
+        $bs = BillingState::fromInvoices(array('blesta_invoice_id' => 2201, 'amount' => '50', 'currency' => 'USD'), static fn (int $id) => Loader::$models['Invoices']->get($id));
+        assertSame(true, $bs['company_mismatch'] ?? false, 'BillingState must flag company_mismatch.');
+    } finally {
+        Configure::set('Blesta.company_id', $prevCompany);
+        Loader::$models = $prevModels;
+    }
+});
+
+runTest('11.4 Bug #4: Apache CGI/FastCGI REDIRECT_HTTP_X_WEBHOOK_SIGNATURE and REDIRECT_HTTP_X_CSRF_TOKEN headers are accepted', function () {
+    // 1. CallbackProcessor::extractSignatureHeader handles REDIRECT_HTTP_*, multi-redirect, and skips empty earlier keys
+    assertSame('t=1,v1=abc', CallbackProcessor::extractSignatureHeader(array(
+        'X-Webhook-Signature' => '',
+        'REDIRECT_HTTP_X_WEBHOOK_SIGNATURE' => 't=1,v1=abc',
+    )));
+    assertSame('t=2,v1=def', CallbackProcessor::extractSignatureHeader(array(
+        'REDIRECT_REDIRECT_HTTP_X_WEBHOOK_SIGNATURE' => 't=2,v1=def',
+    )));
+
+    // 2. Paymos::validate() reading $_SERVER['REDIRECT_HTTP_X_WEBHOOK_SIGNATURE'] directly
+    $db = new InMemoryDbDriver();
+    $now = 1765040000;
+    $clock = static fn (): int => $now;
+    (new CredentialStore($db, null, $clock))->saveCredentials(sampleCredentials());
+    $snapshots = new SnapshotStore($db, $clock);
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1105_r0',
+        'paymos_invoice_id' => 'inv_redir_1105',
+        'platform_ref' => 'inv_1105',
+        'blesta_invoice_id' => 1105,
+        'amount' => '15',
+        'status' => 'awaiting_payment',
+    ));
+    $inv = sandboxInvoice('inv_redir_1105', 'blesta_inv_1105_r0', 'confirming', '15');
+    $body = invoiceWebhook('evt_redir_1105', 'invoice.confirming', $inv, $now);
+    $sig = signWebhook($body, 'whsec_sandbox_blesta_secret_001', $now);
+
+    $prevServer = $_SERVER;
+    $_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] = '';
+    $_SERVER['REDIRECT_HTTP_X_WEBHOOK_SIGNATURE'] = $sig;
+    try {
+        $gw = new Paymos();
+        $gw->setDbDriver($db);
+        $gw->setClock($clock);
+        $gw->setMeta(array('mode' => 'sandbox'));
+        $gw->setBillingStateResolver(static fn (): array => array('paid' => false, 'amount' => '15', 'currency' => 'USD'));
+        // Override only rawBody via reflection/mock? Pass rawBody provider and read real readHeaders() via reflection!
+        $readHeaders = new \ReflectionMethod($gw, 'readHeaders');
+        $headers = $readHeaders->invoke($gw);
+        assertSame($sig, $headers['HTTP_X_WEBHOOK_SIGNATURE'] ?? null, 'Paymos::readHeaders() must lift REDIRECT_HTTP_X_WEBHOOK_SIGNATURE.');
+
+        $gw->setWebhookInputProvider(static fn (): string => $body, static fn (): array => $headers);
+        $gw->validate(array(), array());
+        assertSame(200, $gw->getLastHttpStatus(), 'Webhook signed via REDIRECT_HTTP_X_WEBHOOK_SIGNATURE must succeed.');
+    } finally {
+        $_SERVER = $prevServer;
+    }
+
+    // 3. PaymosController::requireCsrfToken accepts REDIRECT_HTTP_X_CSRF_TOKEN (skipping empty X-CSRF-Token)
+    $connect = new AdminConnect();
+    $connect->setDbDriver($db);
+    $connect->setStaffAuthenticator(static fn (): bool => true);
+    $connect->setCsrfVerifier(static fn (string $t): bool => $t === 'redir-csrf-token');
+    $res = $connect->handleRequest('POST', array('action' => 'invalid'), array(
+        'HTTP_X_CSRF_TOKEN' => '',
+        'REDIRECT_HTTP_X_CSRF_TOKEN' => 'redir-csrf-token',
+    ));
+    assertSame(400, $res['http_status'], 'REDIRECT_HTTP_X_CSRF_TOKEN must pass CSRF check (reach invalid_action 400, not 403).');
+});
+
+runTest('11.5 Bug #5: Re-observing an already-projected external FULL refund keeps review_reason null and flags cash_rewound if rewound', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765050000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+    $intentStore = new RefundIntentStore($db, $credStore, $clock);
+
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1106_r0',
+        'paymos_invoice_id' => 'inv_ext_1106',
+        'platform_ref' => 'inv_1106',
+        'blesta_invoice_id' => 1106,
+        'client_id' => '71',
+        'amount' => '80',
+        'transaction_id' => '0xtx1106',
+        'status' => 'paid',
+        'final_status' => 'paid',
+    ));
+
+    $tx = array('id' => '91106', 'client_id' => '71', 'transaction_id' => '0xtx1106', 'reference_id' => 'inv_ext_1106', 'amount' => '80', 'currency' => 'USD', 'status' => 'approved', 'notes' => '');
+    $native = function (string $cmd, array $input) use ($snapshots, &$tx): array {
+        if ($cmd === 'snapshot') {
+            return array('invoice' => array('id' => 1106, 'client_id' => '71', 'status' => 'active', 'total' => '80', 'currency' => 'USD'), 'transaction' => $tx, 'mapping' => $snapshots->findPaidByBlestaInvoiceId(1106));
+        }
+        if ($cmd === 'marker') {
+            return ($tx['status'] === 'refunded' && strpos($tx['notes'], (string) $input['marker']) !== false) ? array($tx) : array();
+        }
+        if ($cmd === 'Transactions::edit') {
+            $tx['status'] = $input['vars']['status'];
+            $tx['notes'] = $input['vars']['notes'];
+            return array('result' => 'success');
+        }
+        return array();
+    };
+
+    $refundStatus = 'completed';
+    $transport = new SpyTransport(function (array $req) use (&$refundStatus): HttpResponse {
+        $path = (string) parse_url($req['url'], PHP_URL_PATH);
+        if ($path === '/v1/refunds') {
+            return jsonResponse(200, array('items' => array(array('withdrawal_id' => 'wd_ext_1106', 'invoice_id' => 'inv_ext_1106', 'project_id' => 'prj_sandbox_blesta_001', 'is_test' => true, 'mode' => 'full', 'external_order_id' => 'dash_1106', 'status' => $refundStatus)), 'next_cursor' => null));
+        }
+        if ($path === '/v1/refunds/wd_ext_1106') {
+            return jsonResponse(200, array('withdrawal_id' => 'wd_ext_1106', 'invoice_id' => 'inv_ext_1106', 'project_id' => 'prj_sandbox_blesta_001', 'is_test' => true, 'mode' => 'full', 'external_order_id' => 'dash_1106', 'status' => $refundStatus, 'amount' => '80', 'currency' => 'USDC', 'network' => 'base', 'first_sender' => '0xsender1106'));
+        }
+        if ($path === '/v1/invoices/inv_ext_1106') {
+            return jsonResponse(200, sandboxInvoice('inv_ext_1106', 'blesta_inv_1106_r0', 'paid', '80'));
+        }
+        throw new \RuntimeException('Unexpected: ' . $path);
+    });
+
+    $adapter = new RefundAdapter($config, $credStore, $snapshots, $intentStore, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), $native, null, $clock);
+
+    // First discovery projects the full refund cleanly
+    $adapter->discoverExternal('sandbox');
+    $ext1 = $intentStore->externalForPayment('1106');
+    assertSame('91106', $ext1[0]['note_id']);
+    assertSame(null, $ext1[0]['review_reason']);
+
+    // Second discovery (and panel load!) MUST preserve review_reason = null (NEVER refund_unbound_full_draft_missing!)
+    $adapter->discoverExternal('sandbox');
+    $ext2 = $intentStore->externalForPayment('1106');
+    assertSame('91106', $ext2[0]['note_id']);
+    assertSame(null, $ext2[0]['review_reason'], 'Re-observed projected external FULL refund MUST keep review_reason = null.');
+
+    $panel = $adapter->panel(1106, 'en_us');
+    assertSame(null, $panel['external_refunds'][0]['review_reason'], 'Panel load must NOT corrupt projected external FULL refund.');
+
+    // If Paymos status later rewinds from completed -> processing, flag cash_rewound
+    $refundStatus = 'processing';
+    $adapter->discoverExternal('sandbox');
+    $ext3 = $intentStore->externalForPayment('1106');
+    assertSame('cash_rewound', $ext3[0]['review_reason'], 'Rewound projected external FULL refund must flag cash_rewound.');
+});
+
+runTest('11.6 Bug #6: Panel-scoped discoverExternal preserves global cron cursor and paginates read-only across pages', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765060000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+    $intentStore = new RefundIntentStore($db, $credStore, $clock);
+
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1107_r0',
+        'paymos_invoice_id' => 'inv_p2_1107',
+        'platform_ref' => 'inv_1107',
+        'blesta_invoice_id' => 1107,
+        'client_id' => '72',
+        'amount' => '100',
+        'transaction_id' => '0xtx1107',
+        'status' => 'paid_over',
+        'final_status' => 'paid_over',
+    ));
+
+    // Seed an existing global cron cursor on page 99
+    $cursorKey = 'refund_discovery_cursor_sandbox_' . substr(hash('sha256', 'prj_sandbox_blesta_001'), 0, 16);
+    $credStore->putSetting($cursorKey, 'cron_cursor_page_99');
+
+    $requestedCursors = array();
+    $transport = new SpyTransport(function (array $req) use (&$requestedCursors): HttpResponse {
+        $path = (string) parse_url($req['url'], PHP_URL_PATH);
+        parse_str((string) parse_url($req['url'], PHP_URL_QUERY), $q);
+        if ($path === '/v1/refunds') {
+            $c = $q['cursor'] ?? null;
+            $requestedCursors[] = $c;
+            if ($c === null) {
+                return jsonResponse(200, array('items' => array(), 'next_cursor' => 'page_2_cursor'));
+            }
+            if ($c === 'page_2_cursor') {
+                return jsonResponse(200, array('items' => array(array('withdrawal_id' => 'wd_p2_1107', 'invoice_id' => 'inv_p2_1107', 'project_id' => 'prj_sandbox_blesta_001', 'is_test' => true, 'mode' => 'overpayment', 'external_order_id' => 'dash_1107', 'status' => 'completed')), 'next_cursor' => null));
+            }
+        }
+        if ($path === '/v1/refunds/wd_p2_1107') {
+            return jsonResponse(200, array('withdrawal_id' => 'wd_p2_1107', 'invoice_id' => 'inv_p2_1107', 'project_id' => 'prj_sandbox_blesta_001', 'is_test' => true, 'mode' => 'overpayment', 'external_order_id' => 'dash_1107', 'status' => 'completed', 'amount' => '5', 'currency' => 'USDT', 'network' => 'tron', 'first_sender' => 'T1107'));
+        }
+        if ($path === '/v1/invoices/inv_p2_1107') {
+            return jsonResponse(200, sandboxInvoice('inv_p2_1107', 'blesta_inv_1107_r0', 'paid_over', '100'));
+        }
+        throw new \RuntimeException('Unexpected: ' . $req['url']);
+    });
+
+    $native = static function (string $cmd, array $input) use ($snapshots): array {
+        if ($cmd === 'snapshot') {
+            return array('invoice' => array('id' => 1107, 'client_id' => '72', 'status' => 'active', 'total' => '100', 'currency' => 'USD'), 'transaction' => array('id' => '91107', 'client_id' => '72', 'transaction_id' => '0xtx1107', 'reference_id' => 'inv_p2_1107', 'amount' => '100', 'currency' => 'USD', 'status' => 'approved', 'notes' => ''), 'mapping' => $snapshots->findPaidByBlestaInvoiceId(1107));
+        }
+        return array('result' => 'success');
+    };
+
+    $adapter = new RefundAdapter($config, $credStore, $snapshots, $intentStore, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), $native, null, $clock);
+    $panel = $adapter->panel(1107, 'en_us');
+
+    assertSame(array(null, 'page_2_cursor'), $requestedCursors, 'Panel discovery must start at cursor=null and paginate read-only across pages.');
+    assertSame('cron_cursor_page_99', $credStore->getSetting($cursorKey), 'Panel-scoped discovery MUST NOT mutate the global cron cursor.');
+    assertSame(1, count($panel['external_refunds']), 'Panel must find page-2 external refund.');
+    assertSame(false, $panel['can_refund_overpayment'], 'Discovered completed overpayment hides overpayment button.');
+});
+
+runTest('11.7 Bug #7: nativeRefund() returns original transaction_id and marker message so Blesta write-back keeps reconcile() green', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765070000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+    $intentStore = new RefundIntentStore($db, $credStore, $clock);
+
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1108_r0',
+        'paymos_invoice_id' => 'inv_nat_1108',
+        'platform_ref' => 'inv_1108',
+        'blesta_invoice_id' => 1108,
+        'client_id' => '73',
+        'amount' => '40',
+        'transaction_id' => '0xorig_tx_1108',
+        'status' => 'paid',
+        'final_status' => 'paid',
+    ));
+
+    $tx = array('id' => '91108', 'client_id' => '73', 'transaction_id' => '0xorig_tx_1108', 'reference_id' => 'inv_nat_1108', 'amount' => '40', 'currency' => 'USD', 'status' => 'approved', 'message' => '', 'notes' => '');
+    $native = function (string $cmd, array $input) use ($snapshots, &$tx): array {
+        if ($cmd === 'snapshot') {
+            return array('invoice' => array('id' => 1108, 'client_id' => '73', 'status' => 'active', 'total' => '40', 'currency' => 'USD'), 'transaction' => $tx, 'mapping' => $snapshots->findPaidByBlestaInvoiceId(1108));
+        }
+        if ($cmd === 'marker') {
+            return ($tx['status'] === 'refunded' && strpos($tx['message'], (string) $input['marker']) !== false) ? array($tx) : array();
+        }
+        if ($cmd === 'Transactions::edit') {
+            $tx['status'] = $input['vars']['status'];
+            $tx['transaction_id'] = $input['vars']['transaction_id'];
+            $tx['reference_id'] = $input['vars']['reference_id'];
+            $tx['message'] = $input['vars']['message'];
+            return array('result' => 'success');
+        }
+        return array();
+    };
+
+    $lastExt = '';
+    $transport = new SpyTransport(function (array $req) use (&$lastExt): HttpResponse {
+        $path = (string) parse_url($req['url'], PHP_URL_PATH);
+        if ($req['method'] === 'POST' && $path === '/v1/refunds') {
+            $lastExt = json_decode((string) $req['body'], true)['external_order_id'];
+            return jsonResponse(201, array('withdrawal_id' => 'wd_nat_1108', 'status' => 'completed'));
+        }
+        if ($path === '/v1/refunds/wd_nat_1108') {
+            return jsonResponse(200, array('withdrawal_id' => 'wd_nat_1108', 'invoice_id' => 'inv_nat_1108', 'project_id' => 'prj_sandbox_blesta_001', 'is_test' => true, 'mode' => 'full', 'external_order_id' => $lastExt, 'status' => 'completed', 'amount' => '40', 'currency' => 'USDT', 'network' => 'arbitrum', 'first_sender' => '0x1108'));
+        }
+        if ($path === '/v1/invoices/inv_nat_1108') {
+            return jsonResponse(200, sandboxInvoice('inv_nat_1108', 'blesta_inv_1108_r0', 'paid', '40', array('refund_summary' => array('can_refund_full' => true, 'can_refund_overpayment' => false, 'full_refund_amount' => '40', 'overpayment_refund_amount' => null))));
+        }
+        throw new \RuntimeException('Unexpected: ' . $path);
+    });
+
+    $adapter = new RefundAdapter($config, $credStore, $snapshots, $intentStore, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), $native, null, $clock);
+    $res = $adapter->nativeRefund(array('reference_id' => 'inv_nat_1108', 'transaction_id' => '0xorig_tx_1108', 'amount' => '40'));
+    assertSame('refunded', $res['status'] ?? null);
+    assertSame('0xorig_tx_1108', $res['transaction_id'] ?? null, 'nativeRefund() MUST preserve original transaction_id, NOT overwrite with withdrawal_id.');
+    assertSame('inv_nat_1108', $res['reference_id'] ?? null);
+    assertTrue(isset($res['message']) && strpos($res['message'], '[paymos_refund_wd_nat_1108]') !== false, 'nativeRefund() MUST include marker in message.');
+
+    // Simulate Blesta GatewayPayments::refundPayment() writing the returned array directly back onto the transaction!
+    $tx['status'] = $res['status'];
+    $tx['transaction_id'] = $res['transaction_id'];
+    $tx['reference_id'] = $res['reference_id'];
+    $tx['message'] = $res['message'];
+
+    // Subsequent reconcile() MUST stay COMPLETED + PROJECTION_APPLIED (NOT NATIVE_REVIEW!)
+    $intents = $intentStore->forPayment('1108');
+    $adapter->reconcile($intents[0]->operationId());
+    $after = $intentStore->getIntent($intents[0]->operationId());
+    assertSame(RefundStates::COMPLETED, $after->cashState());
+    assertSame(RefundStates::PROJECTION_APPLIED, $after->projectionState(), 'Marker verification must remain APPLIED after Blesta write-back.');
+});
+
+runTest('11.8 Bug #8: Language::loadLang() executes BEFORE loadConfig() in both Paymos and PaymosPlugin constructors', function () use ($pluginRoot) {
+    $probe = <<<'PHP'
+declare(strict_types=1);
+$pluginRoot = $argv[1];
+$events = [];
+class Language {
+    public static function loadLang($file, $lang = null, $dir = null): void {
+        global $events;
+        $events[] = 'loadLang:' . $file;
+    }
+}
+class Loader {
+    public static function loadComponents($parent, array $c): void { $parent->Input = new stdClass(); }
+}
+abstract class NonmerchantGateway {
+    public $Input;
+    protected function loadConfig($file): void {
+        global $events;
+        $events[] = 'gateway.loadConfig';
+    }
+}
+abstract class Plugin {
+    protected function loadConfig($file): void {
+        global $events;
+        $events[] = 'plugin.loadConfig';
+    }
+}
+require_once $pluginRoot . '/components/gateways/nonmerchant/paymos/paymos.php';
+require_once $pluginRoot . '/plugins/paymos/paymos_plugin.php';
+new Paymos();
+new PaymosPlugin();
+echo json_encode($events);
+PHP;
+    $tmp = tempnam(sys_get_temp_dir(), 'blesta_ctor_');
+    file_put_contents($tmp, "<?php\n" . $probe);
+    $out = array();
+    $code = 0;
+    exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tmp) . ' ' . escapeshellarg($pluginRoot) . ' 2>&1', $out, $code);
+    @unlink($tmp);
+    assertSame(0, $code, 'Constructor order probe failed: ' . implode("\n", $out));
+    $events = json_decode(implode('', $out), true);
+    assertSame(array('loadLang:paymos', 'gateway.loadConfig', 'loadLang:paymos_plugin', 'plugin.loadConfig'), $events);
+});
+
+runTest('11.9 Bug #9: staffPermissionsActive() fails closed on DB exception and non-admin staff group stays denied pre- and post-upgrade', function () {
+    $prev = Loader::$models;
+    $prevSession = $_SESSION ?? null;
+    try {
+        // 1. Throwing DB driver -> staffPermissionsActive() fails CLOSED (denies access, NEVER bypasses ACL!)
+        $innerDb = new InMemoryDbDriver();
+        $brokenDb = new class($innerDb) implements DbDriverInterface {
+            private $inner;
+            public function __construct(InMemoryDbDriver $inner) { $this->inner = $inner; }
+            public function driverName(): string { return $this->inner->driverName(); }
+            public function inTransaction(): bool { return $this->inner->inTransaction(); }
+            public function tableExists(string $table): bool { return $this->inner->tableExists($table); }
+            public function execute(string $sql, array $params = array()): int { return $this->inner->execute($sql, $params); }
+            public function fetchOne(string $sql, array $params = array()): ?array {
+                throw new \PDOException('DB connection dropped');
+            }
+            public function fetchAll(string $sql, array $params = array()): array { return $this->inner->fetchAll($sql, $params); }
+            public function insertUnique(string $table, array $columns, ?string $conflictColumn = null): bool { return $this->inner->insertUnique($table, $columns, $conflictColumn); }
+            public function casUpdate(string $table, array $set, array $where, array $conditions = array()): int { return $this->inner->casUpdate($table, $set, $where, $conditions); }
+            public function deleteExpired(string $table, string $column, int $now, int $limit = 100): int { return $this->inner->deleteExpired($table, $column, $now, $limit); }
+            public function beginTransaction(): void { $this->inner->beginTransaction(); }
+            public function commit(): bool { return $this->inner->commit(); }
+            public function rollBack(): void { $this->inner->rollBack(); }
+            public function acquireNamedLock(string $name, int $timeoutSeconds = 10): bool { return $this->inner->acquireNamedLock($name, $timeoutSeconds); }
+            public function isNamedLockOwned(string $name): bool { return $this->inner->isNamedLockOwned($name); }
+            public function releaseNamedLock(string $name): void { $this->inner->releaseNamedLock($name); }
+        };
+        $acl = new FakeBlestaAcl();
+        $acl->staffGroupOf = array(7 => 3, 9 => 5);
+        $acl->allowed = array(
+            'staff_group_3|admin_company_gateways' => true,
+            // Staff 9 is in read-only/support group 5 (no billing/gateway permissions, no paymos permissions)
+        );
+        $acl->install();
+
+        $_SESSION['blesta_staff_id'] = 9;
+        $connectBroken = new AdminConnect();
+        $connectBroken->setDbDriver($brokenDb);
+        $connectBroken->setCsrfVerifier(static fn (): bool => true);
+        $resBroken = $connectBroken->handleRequest('POST', array('action' => 'start', '_csrf_token' => 'ok'));
+        assertSame(403, $resBroken['http_status'], 'DB failure in staffPermissionsActive() MUST fail closed with 403.');
+
+        // 2. Pre-upgrade window (permissionsRegistered = false): non-admin support staff 9 is STILL denied!
+        $acl->permissionsRegistered = false;
+        $db = new InMemoryDbDriver();
+        $connectPre = new AdminConnect();
+        $connectPre->setDbDriver($db);
+        $connectPre->setCsrfVerifier(static fn (): bool => true);
+        $resPreSupport = $connectPre->handleRequest('POST', array('action' => 'invalid', '_csrf_token' => 'ok'));
+        assertSame(403, $resPreSupport['http_status'], 'Read-only/support staff MUST be denied even pre-upgrade.');
+
+        // Admin staff 7 (holding admin_company_gateways) keeps access during pre-upgrade window
+        $_SESSION['blesta_staff_id'] = 7;
+        $connectPreAdmin = new AdminConnect();
+        $connectPreAdmin->setDbDriver($db);
+        $connectPreAdmin->setCsrfVerifier(static fn (): bool => true);
+        $resPreAdmin = $connectPreAdmin->handleRequest('POST', array('action' => 'invalid', '_csrf_token' => 'ok'));
+        assertSame(400, $resPreAdmin['http_status'], 'Gateway admin reaches action (400 invalid_action) during pre-upgrade window.');
+    } finally {
+        Loader::$models = $prev;
+        if ($prevSession === null) {
+            unset($_SESSION['blesta_staff_id']);
+        } else {
+            $_SESSION = $prevSession;
+        }
+    }
+});
+
+runTest('11.10 Bug #10: Paymos::success() blocks IDOR cross-client/cross-env reads and maps terminal statuses accurately', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765080000;
+    $clock = static fn (): int => $now;
+    $snapshots = new SnapshotStore($db, $clock);
+
+    $cases = array(
+        array('id' => 'inv_s_paid', 'ext' => 'blesta_inv_1110_r0', 'status' => 'paid', 'final' => 'paid', 'expected' => 'approved'),
+        array('id' => 'inv_s_canc', 'ext' => 'blesta_inv_1111_r0', 'status' => 'cancelled', 'final' => 'cancelled', 'expected' => 'void'),
+        array('id' => 'inv_s_exp', 'ext' => 'blesta_inv_1112_r0', 'status' => 'expired', 'final' => 'expired', 'expected' => 'void'),
+        array('id' => 'inv_s_und', 'ext' => 'blesta_inv_1113_r0', 'status' => 'underpaid', 'final' => 'underpaid', 'expected' => 'declined'),
+        array('id' => 'inv_s_cf', 'ext' => 'blesta_inv_1114_r0', 'status' => 'create_failed', 'final' => null, 'expected' => 'declined'),
+        array('id' => 'inv_s_open', 'ext' => 'blesta_inv_1115_r0', 'status' => 'confirming', 'final' => null, 'expected' => 'pending'),
+    );
+    foreach ($cases as $c) {
+        seedSnapshot($snapshots, array(
+            'external_order_id' => $c['ext'],
+            'paymos_invoice_id' => $c['id'],
+            'client_id' => '55',
+            'amount' => '75',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'status' => $c['status'],
+            'final_status' => $c['final'],
+            'transaction_id' => '0x' . $c['id'],
+        ));
+    }
+
+    $prevSession = $_SESSION ?? null;
+    try {
+        $gw = new Paymos();
+        $gw->setDbDriver($db);
+        $gw->setClock($clock);
+        $gw->setMeta(array('mode' => 'sandbox'));
+
+        // IDOR attempt 1: wrong client_id in GET
+        unset($_SESSION['blesta_client_id']);
+        $idor1 = $gw->success(array('external_order_id' => 'blesta_inv_1110_r0', 'client_id' => '999'), array());
+        assertSame(null, $idor1['reference_id'], 'Wrong client_id must not leak snapshot.');
+        assertSame(null, $idor1['amount']);
+
+        // IDOR attempt 2: anonymous (no client_id, no session)
+        $idor2 = $gw->success(array('external_order_id' => 'blesta_inv_1110_r0'), array());
+        assertSame(null, $idor2['reference_id'], 'Anonymous caller must not leak client snapshot.');
+
+        // IDOR attempt 3: logged in as client 999 trying to pass client_id=55 in GET
+        $_SESSION['blesta_client_id'] = '999';
+        $idor3 = $gw->success(array('external_order_id' => 'blesta_inv_1110_r0', 'client_id' => '55'), array());
+        assertSame(null, $idor3['reference_id'], 'Session/GET client_id mismatch must block IDOR.');
+
+        // Environment mismatch (live mode must not expose sandbox snapshot)
+        $_SESSION['blesta_client_id'] = '55';
+        $gw->setMeta(array('mode' => 'live'));
+        $envMismatch = $gw->success(array('external_order_id' => 'blesta_inv_1110_r0', 'client_id' => '55'), array());
+        assertSame(null, $envMismatch['reference_id'], 'Environment mismatch must not leak snapshot.');
+
+        // Authorized owner in matching environment sees accurate Blesta statuses
+        $gw->setMeta(array('mode' => 'sandbox'));
+        foreach ($cases as $c) {
+            $res = $gw->success(array('external_order_id' => $c['ext'], 'client_id' => '55'), array());
+            assertSame($c['expected'], $res['status'], 'Status mapping for ' . $c['status']);
+            assertSame($c['id'], $res['reference_id']);
+        }
+    } finally {
+        if ($prevSession === null) {
+            unset($_SESSION['blesta_client_id']);
+        } else {
+            $_SESSION = $prevSession;
+        }
+    }
+});
+
+runTest('11.11 Bug #11: Deleted and voided/draft Blesta invoices trigger manual_review on PAID webhooks & cron, blesta_invoice_missing on unpaid deleted', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765090000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+    $eventStore = new PdoEventStore($db, $clock);
+
+    // 1. BillingState detects void and draft invoices
+    $voidState = BillingState::fromInvoices(
+        array('blesta_invoice_id' => 1120, 'amount' => '20', 'currency' => 'USD'),
+        static fn (int $id) => (object) array('id' => $id, 'status' => 'void', 'date_closed' => '2026-11-28 00:00:00', 'due' => '0', 'total' => '20', 'currency' => 'USD')
+    );
+    assertSame(true, $voidState['voided'], 'Void invoice must expose voided=true.');
+    assertSame(false, $voidState['paid'], 'Void invoice must NOT be treated as paid.');
+
+    $draftState = BillingState::fromInvoices(
+        array('blesta_invoice_id' => 1121, 'amount' => '20', 'currency' => 'USD'),
+        static fn (int $id) => (object) array('id' => $id, 'status' => 'draft', 'date_closed' => null, 'due' => '20', 'total' => '20', 'currency' => 'USD')
+    );
+    assertSame(true, $draftState['voided'], 'Draft invoice must expose voided=true.');
+
+    // 2. Webhook PAID for deleted invoice -> manual_review, NO transaction returned, status = paid
+    seedSnapshot($snapshots, array('external_order_id' => 'blesta_inv_1122_r0', 'paymos_invoice_id' => 'inv_del_1122', 'platform_ref' => 'inv_1122', 'blesta_invoice_id' => 1122, 'amount' => '20', 'status' => 'awaiting_payment'));
+    seedSnapshot($snapshots, array('external_order_id' => 'blesta_inv_1123_r0', 'paymos_invoice_id' => 'inv_void_1123', 'platform_ref' => 'inv_1123', 'blesta_invoice_id' => 1123, 'amount' => '20', 'status' => 'awaiting_payment'));
+    seedSnapshot($snapshots, array('external_order_id' => 'blesta_inv_1124_r0', 'paymos_invoice_id' => 'inv_unpaid_del_1124', 'platform_ref' => 'inv_1124', 'blesta_invoice_id' => 1124, 'amount' => '20', 'status' => 'awaiting_payment'));
+
+    $notes = array();
+    $invoicesMap = array(
+        'inv_del_1122' => sandboxInvoice('inv_del_1122', 'blesta_inv_1122_r0', 'paid', '20', array('payment' => array('tx_hash' => '0xdel1122'))),
+        'inv_void_1123' => sandboxInvoice('inv_void_1123', 'blesta_inv_1123_r0', 'paid', '20', array('payment' => array('tx_hash' => '0xvoid1123'))),
+        'inv_unpaid_del_1124' => sandboxInvoice('inv_unpaid_del_1124', 'blesta_inv_1124_r0', 'expired', '20'),
+    );
+    $transport = new SpyTransport(static function (array $req) use ($invoicesMap): HttpResponse {
+        $id = substr((string) parse_url($req['url'], PHP_URL_PATH), 13);
+        return jsonResponse(200, $invoicesMap[$id]);
+    });
+    $processor = new CallbackProcessor(
+        $config,
+        $snapshots,
+        $eventStore,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport),
+        static function (array $snap): array {
+            $id = (int) ($snap['blesta_invoice_id'] ?? 0);
+            if ($id === 1122 || $id === 1124) {
+                return array('deleted' => true, 'voided' => false, 'paid' => false);
+            }
+            return array('deleted' => false, 'voided' => true, 'paid' => false);
+        },
+        null,
+        null,
+        $clock,
+        null,
+        function (array $snap, string $title, string $body) use (&$notes): bool {
+            $notes[] = array('id' => $snap['paymos_invoice_id'], 'title' => $title, 'body' => $body);
+            return true;
+        }
+    );
+
+    $b1 = invoiceWebhook('evt_del_1122', 'invoice.paid', $invoicesMap['inv_del_1122'], $now);
+    $r1 = $processor->handle($b1, signWebhook($b1, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(200, $r1['http_status']);
+    assertSame('manual_review', $r1['status']);
+    assertSame(null, $r1['transaction'], 'Deleted invoice MUST NOT auto-approve transaction.');
+    $m1 = SnapshotStore::decodeMeta($snapshots->findByInvoiceId('inv_del_1122')['payload_meta']);
+    assertSame('blesta_invoice_deleted', $m1['manual_review_reason'] ?? null);
+
+    $b2 = invoiceWebhook('evt_void_1123', 'invoice.paid', $invoicesMap['inv_void_1123'], $now);
+    $r2 = $processor->handle($b2, signWebhook($b2, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(200, $r2['http_status']);
+    assertSame('manual_review', $r2['status']);
+    assertSame(null, $r2['transaction'], 'Voided invoice MUST NOT auto-approve transaction.');
+    $m2 = SnapshotStore::decodeMeta($snapshots->findByInvoiceId('inv_void_1123')['payload_meta']);
+    assertSame('blesta_invoice_voided', $m2['manual_review_reason'] ?? null);
+    assertSame(2, count($notes), 'Both deleted and voided paid invoices must write a native client note.');
+
+    // Unpaid expired invoice for deleted Blesta invoice -> transitions cleanly to blesta_invoice_missing
+    $b3 = invoiceWebhook('evt_unpaid_del_1124', 'invoice.expired', $invoicesMap['inv_unpaid_del_1124'], $now);
+    $r3 = $processor->handle($b3, signWebhook($b3, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame('blesta_invoice_missing', $r3['status']);
+    assertSame(SnapshotStore::STATUS_BLESTA_INVOICE_MISSING, $snapshots->findByInvoiceId('inv_unpaid_del_1124')['status']);
+});
+
+runTest('11.12 Bug #12: Transient ApiException (503/429) & network errors -> 503, non-retryable ApiException -> 502, STATUS_CREATING -> 409, commit failure -> 500', function () {
+    $inner = new InMemoryDbDriver();
+    $db = new CommitFailingDb($inner);
+    $now = 1765100000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($inner, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($inner, $clock);
+    $eventStore = new PdoEventStore($db, $clock);
+
+    seedSnapshot($snapshots, array('external_order_id' => 'blesta_inv_1130_r0', 'paymos_invoice_id' => 'inv_err_1130', 'platform_ref' => 'inv_1130', 'blesta_invoice_id' => 1130, 'amount' => '10', 'status' => 'awaiting_payment'));
+    seedSnapshot($snapshots, array('external_order_id' => 'blesta_inv_1131_r0', 'paymos_invoice_id' => 'pending:blesta_inv_1131_r0', 'platform_ref' => 'inv_1131', 'blesta_invoice_id' => 1131, 'amount' => '10', 'status' => CheckoutService::STATUS_CREATING));
+
+    $mode = '503';
+    $transport = new SpyTransport(function (array $req) use (&$mode): HttpResponse {
+        if ($mode === '500') {
+            return jsonResponse(500, array('type' => 'about:blank', 'title' => 'Server Error', 'status' => 500, 'detail' => 'Internal error', 'code' => 'server_error'));
+        }
+        if ($mode === '503') {
+            return jsonResponse(503, array('type' => 'about:blank', 'title' => 'Unavailable', 'status' => 503, 'detail' => 'Upstream down', 'code' => 'unavailable'));
+        }
+        if ($mode === '429') {
+            return jsonResponse(429, array('type' => 'about:blank', 'title' => 'Too Many Requests', 'status' => 429, 'detail' => 'Rate limited', 'code' => 'rate_limited'));
+        }
+        if ($mode === 'network') {
+            throw new \RuntimeException('Paymos HTTP error: Operation timed out');
+        }
+        if ($mode === '404') {
+            return jsonResponse(404, array('type' => 'about:blank', 'title' => 'Not Found', 'status' => 404, 'detail' => 'Missing', 'code' => 'not_found'));
+        }
+        return jsonResponse(200, sandboxInvoice('inv_err_1130', 'blesta_inv_1130_r0', 'paid', '10'));
+    });
+
+    $processor = new CallbackProcessor($config, $snapshots, $eventStore, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), static fn (): array => array('paid' => false, 'amount' => '10', 'currency' => 'USD'), null, null, $clock);
+    $paid1130 = sandboxInvoice('inv_err_1130', 'blesta_inv_1130_r0', 'paid', '10');
+
+    foreach (array(array('500', 503), array('503', 503), array('429', 503), array('network', 503), array('404', 502)) as $pair) {
+        list($case, $expectedHttp) = $pair;
+        $mode = $case;
+        $body = invoiceWebhook('evt_bug12_' . $case, 'invoice.paid', $paid1130, $now);
+        $res = $processor->handle($body, signWebhook($body, 'whsec_sandbox_blesta_secret_001', $now), $now);
+        assertSame($expectedHttp, $res['http_status'], 'HTTP status for reverse-verify ' . $case);
+        assertSame(false, $eventStore->isCommitted('evt_bug12_' . $case), 'Failed verify must release event reservation.');
+    }
+
+    // STATUS_CREATING pending bind -> HTTP 409 (not 400!)
+    $bodyPending = invoiceWebhook('evt_bug12_pending', 'invoice.paid', sandboxInvoice('inv_any_1131', 'blesta_inv_1131_r0', 'paid', '10'), $now);
+    $resPending = $processor->handle($bodyPending, signWebhook($bodyPending, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(409, $resPending['http_status'], 'STATUS_CREATING snapshot must return HTTP 409.');
+
+    // Commit failure -> HTTP 500 (not 400!)
+    $mode = 'ok';
+    $db->failNextEventCommit = true;
+    $bodyCommit = invoiceWebhook('evt_bug12_commit', 'invoice.paid', $paid1130, $now);
+    $resCommit = $processor->handle($bodyCommit, signWebhook($bodyCommit, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(500, $resCommit['http_status'], 'Dedup commit failure must return HTTP 500.');
+});
+
+runTest('11.13 Bug #13: Cron resolvePaymentApplier() throws on Transactions::apply() errors and applies remaining allocations via getApplied() on retry', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765110000;
+    $clock = static function () use (&$now): int { return $now; };
+    (new CredentialStore($db, null, $clock))->saveCredentials(sampleCredentials());
+    $snapshots = new SnapshotStore($db, $clock);
+
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1135_r0',
+        'paymos_invoice_id' => 'inv_apply_1135',
+        'platform_ref' => 'inv_1135',
+        'blesta_invoice_id' => 1135,
+        'payload_meta' => json_encode(array('invoices' => array(array('id' => 1135, 'amount' => '30')))),
+        'amount' => '30',
+        'status' => 'awaiting_payment',
+        'created_at' => $now - 200,
+    ));
+
+    $prev = Loader::$models;
+    $failApply = true;
+    $appliedRows = array();
+    $txStored = null;
+    $applyAttempts = 0;
+
+    Loader::$models['Invoices'] = new class {
+        public function get(int $id) { return (object) array('id' => $id, 'client_id' => 9, 'status' => 'active', 'date_closed' => null, 'total' => '30', 'due' => '30', 'currency' => 'USD'); }
+    };
+    Loader::$models['GatewayManager'] = new class {
+        public function getByClass(string $class, int $companyId) { return array((object) array('id' => 42)); }
+    };
+    Loader::$models['Transactions'] = new class($failApply, $appliedRows, $txStored, $applyAttempts) {
+        public $failApply; public $appliedRows; public $txStored; public $applyAttempts;
+        private $lastErrors = false;
+        public function __construct(&$failApply, &$appliedRows, &$txStored, &$applyAttempts) {
+            $this->failApply = &$failApply; $this->appliedRows = &$appliedRows; $this->txStored = &$txStored; $this->applyAttempts = &$applyAttempts;
+        }
+        public function getByTransactionId($txId, $clientId = null, $gatewayId = null) { return $this->txStored; }
+        public function add(array $vars) { $this->lastErrors = false; $this->txStored = (object) array('id' => 91135, 'transaction_id' => $vars['transaction_id']); return 91135; }
+        public function getApplied($txId): array { return $this->appliedRows; }
+        public function apply($txId, array $vars): void {
+            $this->applyAttempts++;
+            if ($this->failApply) {
+                $this->lastErrors = array('amounts' => array('valid' => 'Invoice locked'));
+                return;
+            }
+            $this->lastErrors = false;
+            foreach ($vars['amounts'] as $item) {
+                $this->appliedRows[] = (object) array('invoice_id' => $item['invoice_id'], 'applied_amount' => $item['amount']);
+            }
+        }
+        public function errors() { return $this->lastErrors; }
+    };
+
+    $transport = new SpyTransport(static function (array $req): HttpResponse {
+        $path = (string) parse_url($req['url'], PHP_URL_PATH);
+        if ($path === '/v1/invoices/inv_apply_1135') {
+            return jsonResponse(200, sandboxInvoice('inv_apply_1135', 'blesta_inv_1135_r0', 'paid', '30', array('payment' => array('tx_hash' => '0xapply1135'))));
+        }
+        return jsonResponse(200, array('items' => array(), 'next_cursor' => null));
+    });
+
+    try {
+        $plugin = new PaymosPlugin();
+        $plugin->setDbDriver($db);
+        $plugin->setClock($clock);
+        $plugin->setMeta(array('mode' => 'sandbox'));
+        $plugin->setClientFactory(static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport));
+
+        // First cron tick: add() succeeds, apply() sets errors -> MUST fail & keep snapshot retryable!
+        $r1 = $plugin->cron(PaymosPlugin::CRON_KEY);
+        assertSame(1, $r1['reconcile']['errors'], 'Failed Transactions::apply() must count as an error.');
+        assertSame('awaiting_payment', $snapshots->findByInvoiceId('inv_apply_1135')['status'], 'Snapshot must remain retryable when apply() fails.');
+        assertSame(0, count($appliedRows));
+
+        // Second cron tick: transaction exists via getByTransactionId(), getApplied() is empty -> applies remaining 30!
+        $failApply = false;
+        $now += Reconciler::THROTTLE_SECONDS + 1;
+        $r2 = $plugin->cron(PaymosPlugin::CRON_KEY);
+        assertSame(0, $r2['reconcile']['errors']);
+        assertSame(1, $r2['reconcile']['applied']);
+        assertSame(1, count($appliedRows), 'Retry must apply remaining unapplied invoice allocation.');
+        assertSame('30', (string) $appliedRows[0]->applied_amount);
+        assertSame('paid', $snapshots->findByInvoiceId('inv_apply_1135')['status']);
+    } finally {
+        Loader::$models = $prev;
+    }
+});
+
+runTest('11.14 Bugs #14 & #27: Refund snapshot lookup checks gateway_id, paginates >20 client transactions, removes getByReference(), and renders btn-secondary', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765120000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+    $intentStore = new RefundIntentStore($db, $credStore, $clock);
+
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1140_r0',
+        'paymos_invoice_id' => 'inv_page2_1140',
+        'platform_ref' => 'inv_1140',
+        'blesta_invoice_id' => 1140,
+        'client_id' => '77',
+        'amount' => '60',
+        'transaction_id' => '0xpage2_1140',
+        'status' => 'paid',
+        'final_status' => 'paid',
+    ));
+
+    // Build 25 transactions: first 20 unrelated, #21 is same reference_id on WRONG gateway (99), #22 is Paymos gateway (42) on page 2!
+    $allTx = array();
+    for ($i = 1; $i <= 20; $i++) {
+        $allTx[] = (object) array('id' => 5000 + $i, 'client_id' => 77, 'gateway_id' => 42, 'transaction_id' => '0xother_' . $i, 'reference_id' => 'inv_other_' . $i, 'amount' => '10', 'currency' => 'USD', 'status' => 'approved', 'message' => '');
+    }
+    $allTx[] = (object) array('id' => 5021, 'client_id' => 77, 'gateway_id' => 99, 'transaction_id' => '0xpage2_1140', 'reference_id' => 'inv_page2_1140', 'amount' => '60', 'currency' => 'USD', 'status' => 'approved', 'message' => '');
+    $allTx[] = (object) array('id' => 5022, 'client_id' => 77, 'gateway_id' => 42, 'transaction_id' => '0xpage2_1140', 'reference_id' => 'inv_page2_1140', 'amount' => '60', 'currency' => 'USD', 'status' => 'approved', 'message' => '');
+
+    $prev = Loader::$models;
+    $seenStatuses = array();
+    $seenGatewayArg = null;
+    Loader::$models['Invoices'] = new class {
+        public function get(int $id) { return (object) array('id' => $id, 'client_id' => 77, 'status' => 'active', 'total' => '60', 'currency' => 'USD'); }
+    };
+    Loader::$models['GatewayManager'] = new class {
+        public function getByClass(string $class, int $companyId) { return array((object) array('id' => 42)); }
+    };
+    Loader::$models['Transactions'] = new class($allTx, $seenStatuses, $seenGatewayArg) {
+        private $allTx; public $seenStatuses; public $seenGatewayArg;
+        public function __construct(array $allTx, array &$seenStatuses, &$seenGatewayArg) {
+            $this->allTx = $allTx; $this->seenStatuses = &$seenStatuses; $this->seenGatewayArg = &$seenGatewayArg;
+        }
+        public function getByTransactionId($txId, $clientId = null, $gatewayId = null) {
+            $this->seenGatewayArg = $gatewayId;
+            return null; // Force fallback to paginated getList()
+        }
+        public function getList($clientId = null, $status = 'approved', $page = 1, array $orderBy = array(), array $filters = array()): array {
+            $this->seenStatuses[] = $status;
+            // Simulate pagination (20 rows per page) ignoring filters so we prove multi-page scan works!
+            return array_slice($this->allTx, ($page - 1) * 20, 20);
+        }
+    };
+
+    try {
+        $transport = new SpyTransport(static fn (): HttpResponse => jsonResponse(200, array('items' => array(), 'next_cursor' => null)));
+        $adapter = new RefundAdapter($config, $credStore, $snapshots, $intentStore, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), null, null, $clock);
+        $callNative = new \ReflectionMethod($adapter, 'callNative');
+        $snap = $callNative->invoke($adapter, 'snapshot', array('invoice_id' => 1140));
+        assertSame(42, $seenGatewayArg, 'getByTransactionId must pass resolved Paymos gateway_id.');
+        assertSame('all', $seenStatuses[0] ?? null, 'getList must pass status=all.');
+        assertSame('5022', $snap['transaction']['id'], 'Must skip foreign gateway_id=99 and locate Paymos transaction #5022 on page 2.');
+
+        // Bug #27: Panel HTML uses Bootstrap 5 btn-secondary, never btn-default, and RefundAdapter has no getByReference() call
+        $panel = $adapter->panel(1140, 'en_us');
+        assertTrue(strpos($panel['html'], 'btn-secondary') !== false, 'Refund buttons must use btn-secondary.');
+        assertTrue(strpos($panel['html'], 'btn-default') === false, 'Refund buttons must not use legacy Bootstrap 3 btn-default.');
+        $adapterSrc = (string) file_get_contents(dirname(__DIR__) . '/components/gateways/nonmerchant/paymos/src/RefundAdapter.php');
+        assertTrue(strpos($adapterSrc, 'getByReference') === false, 'Dead Transactions::getByReference() branch must be removed.');
+    } finally {
+        Loader::$models = $prev;
+    }
+});
+
+runTest('11.15 Bug #15: Refund cron stops polling settled terminal intents, uses short backoff for PROJECTION_PENDING, and paginates >100 intents', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765130000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+    $intentStore = new RefundIntentStore($db, $credStore, $clock);
+
+    // 1. Settled terminal intents (COMPLETED+PROJECTION_APPLIED, FAILED, CANCELLED) stop polling (next_check = 0)
+    $intentStore->withPaymentLock('1150', function () use ($intentStore, $now): void {
+        $settled = $intentStore->createIntent(new \Paymos\Plugin\RefundIntent(array(
+            'operation_id' => '00000000-0000-4000-8000-000000000001',
+            'request_token' => RefundIntentStore::uuid(),
+            'installation_id' => $intentStore->installationId(),
+            'platform' => 'blesta',
+            'native_payment_key' => '1150',
+            'invoice_id' => 'inv_1150',
+            'project_id' => 'prj_sandbox_blesta_001',
+            'environment' => 'sandbox',
+            'mode' => RefundStates::FULL,
+            'full_draft' => array('amount_minor' => '1000', 'currency' => 'USD'),
+        )));
+        $intentStore->recordState($settled->operationId(), RefundStates::COMPLETED, RefundStates::PROJECTION_APPLIED, null);
+        $intentStore->defer($settled->operationId(), $now);
+    });
+    assertSame(0, (int) $db->tables[RefundIntentStore::TABLE]['00000000-0000-4000-8000-000000000001']['next_check'], 'Settled COMPLETED+APPLIED must set next_check = 0.');
+    $dueAfterSettled = $intentStore->listDue(new \DateTimeImmutable('@' . ($now + 999999)), 100, null);
+    assertSame(0, count($dueAfterSettled->items()), 'Settled terminal intents must never appear in listDue().');
+
+    // 2. COMPLETED + PROJECTION_PENDING MUST use short retry backoff (120s on check 1), NOT 86400s!
+    $intentStore->withPaymentLock('1151', function () use ($intentStore, $now): void {
+        $pendingProj = $intentStore->createIntent(new \Paymos\Plugin\RefundIntent(array(
+            'operation_id' => '00000000-0000-4000-8000-000000000002',
+            'request_token' => RefundIntentStore::uuid(),
+            'installation_id' => $intentStore->installationId(),
+            'platform' => 'blesta',
+            'native_payment_key' => '1151',
+            'invoice_id' => 'inv_1151',
+            'project_id' => 'prj_sandbox_blesta_001',
+            'environment' => 'sandbox',
+            'mode' => RefundStates::FULL,
+            'full_draft' => array('amount_minor' => '1000', 'currency' => 'USD'),
+        )));
+        $intentStore->recordState($pendingProj->operationId(), RefundStates::COMPLETED, RefundStates::PROJECTION_PENDING, null);
+        $intentStore->defer($pendingProj->operationId(), $now);
+    });
+    $nextCheckPending = (int) $db->tables[RefundIntentStore::TABLE]['00000000-0000-4000-8000-000000000002']['next_check'];
+    assertSame($now + 120, $nextCheckPending, 'COMPLETED + PROJECTION_PENDING must get short backoff (120s), NOT 24h (86400s).');
+
+    // 3. >100 due intents (105 REVIEW intents on page 1 + 1 active PROCESSING intent on page 2):
+    // RefundAdapter::run() MUST paginate past 100 AND prioritize active intent!
+    for ($i = 10; $i < 115; $i++) {
+        $opId = sprintf('10000000-0000-4000-8000-%012d', $i);
+        $pk = (string) (2000 + $i);
+        $db->tables[RefundIntentStore::TABLE][$opId] = array(
+            'operation_id' => $opId,
+            'installation_id' => $intentStore->installationId(),
+            'request_token' => RefundIntentStore::uuid(),
+            'external_order_id' => 'ext_rev_' . $i,
+            'native_payment_key' => $pk,
+            'withdrawal_id' => 'wd_rev_' . $i,
+            'payload' => (string) json_encode(array(
+                'operation_id' => $opId,
+                'request_token' => RefundIntentStore::uuid(),
+                'installation_id' => $intentStore->installationId(),
+                'platform' => 'blesta',
+                'native_payment_key' => $pk,
+                'invoice_id' => 'inv_rev_' . $i,
+                'project_id' => 'prj_sandbox_blesta_001',
+                'environment' => 'sandbox',
+                'mode' => RefundStates::FULL,
+                'cash_state' => RefundStates::REVIEW,
+                'projection_state' => RefundStates::NATIVE_REVIEW,
+                'withdrawal_id' => 'wd_rev_' . $i,
+                'full_draft' => array('amount_minor' => '1000', 'currency' => 'USD'),
+                'version' => 1,
+                'created_at' => $now - 500,
+                'checks' => 1,
+            )),
+            'version' => 1,
+            'created_at' => $now - 500,
+            'next_check' => $now - 10,
+        );
+    }
+    // Page-2 active intent (lexicographically after all 105 page-1 REVIEW intents)
+    $activeOp = '99999999-0000-4000-8000-000000000001';
+    $db->tables[RefundIntentStore::TABLE][$activeOp] = array(
+        'operation_id' => $activeOp,
+        'installation_id' => $intentStore->installationId(),
+        'request_token' => RefundIntentStore::uuid(),
+        'external_order_id' => 'ext_active_p2',
+        'native_payment_key' => '2999',
+        'withdrawal_id' => 'wd_active_p2',
+        'payload' => (string) json_encode(array(
+            'operation_id' => $activeOp,
+            'request_token' => RefundIntentStore::uuid(),
+            'installation_id' => $intentStore->installationId(),
+            'platform' => 'blesta',
+            'native_payment_key' => '2999',
+            'invoice_id' => 'inv_active_p2',
+            'project_id' => 'prj_sandbox_blesta_001',
+            'environment' => 'sandbox',
+            'mode' => RefundStates::FULL,
+            'cash_state' => RefundStates::PROCESSING,
+            'projection_state' => RefundStates::PROJECTION_NONE,
+            'withdrawal_id' => 'wd_active_p2',
+            'full_draft' => array('amount_minor' => '1000', 'currency' => 'USD'),
+            'version' => 1,
+            'created_at' => $now - 60,
+            'checks' => 0,
+        )),
+        'version' => 1,
+        'created_at' => $now - 60,
+        'next_check' => $now - 10,
+    );
+
+    $polledOrder = array();
+    $transport = new SpyTransport(function (array $req) use (&$polledOrder): HttpResponse {
+        $path = (string) parse_url($req['url'], PHP_URL_PATH);
+        $polledOrder[] = $path;
+        return jsonResponse(200, array('items' => array(), 'next_cursor' => null));
+    });
+    $adapter = new RefundAdapter($config, $credStore, $snapshots, $intentStore, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), static fn (): array => array(), null, $clock);
+    $adapter->run($now);
+
+    assertTrue(in_array('/v1/refunds/wd_active_p2', $polledOrder, true), 'Page-2 active refund MUST NOT be starved behind 105 page-1 intents.');
+    assertSame('/v1/refunds/wd_active_p2', $polledOrder[0] ?? null, 'Active refund on page 2 must be prioritized ahead of REVIEW intents.');
+});
+
+runTest('11.16 Bug #16: ISO 4217 precision for zero-decimal JPY, 3-decimal KWD, and 4-decimal Blesta USD amounts', function () {
+    assertSame(0, Config::currencyDecimals('JPY'));
+    assertSame(0, Config::currencyDecimals('KRW'));
+    assertSame(3, Config::currencyDecimals('KWD'));
+    assertSame(3, Config::currencyDecimals('BHD'));
+    assertSame(2, Config::currencyDecimals('USD'));
+
+    assertSame('1500', Config::formatAmountForCurrency('1500.0000', 'JPY'));
+    assertSame('1501', Config::formatAmountForCurrency('1500.6000', 'JPY'));
+    assertSame('10.125', Config::formatAmountForCurrency('10.1250', 'KWD'));
+    assertSame('19.99', Config::formatAmountForCurrency('19.9940', 'USD'));
+    assertSame('20', Config::formatAmountForCurrency('19.9950', 'USD'));
+
+    $db = new InMemoryDbDriver();
+    $now = 1765140000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+    $intentStore = new RefundIntentStore($db, $credStore, $clock);
+
+    $sent = array();
+    $transport = new SpyTransport(function (array $req) use (&$sent): HttpResponse {
+        $body = json_decode((string) $req['body'], true);
+        $sent[] = $body;
+        $id = 'inv_prec_' . count($sent);
+        return jsonResponse(201, array('invoice_id' => $id, 'payment_url' => 'https://checkout.paymos.io/inv/' . $id, 'status' => 'awaiting_client'));
+    });
+
+    $checkout = new CheckoutService($config, $snapshots, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), null, $clock);
+    $jpy = $checkout->createCheckout('9', '1500.4000', 'JPY', array(array('id' => 1160, 'amount' => '1500.4000')));
+    assertSame('1500', $sent[0]['amount'], 'JPY checkout amount must have 0 decimals.');
+    assertSame('1500', $jpy['amount']);
+
+    $kwd = $checkout->createCheckout('9', '10.1250', 'KWD', array(array('id' => 1161, 'amount' => '10.1250')));
+    assertSame('10.125', $sent[1]['amount'], 'KWD checkout amount must preserve 3 decimals.');
+
+    $usd = $checkout->createCheckout('9', '19.9940', 'USD', array(array('id' => 1162, 'amount' => '19.9940')));
+    assertSame('19.99', $sent[2]['amount'], 'USD 4-decimal Blesta amount must format cleanly to 2 decimals.');
+
+    // RefundAdapter::buildFullDraft() computes currency-accurate amount_minor
+    $adapter = new RefundAdapter($config, $credStore, $snapshots, $intentStore, null, null, null, $clock);
+    $buildDraft = new \ReflectionMethod($adapter, 'buildFullDraft');
+
+    $jpyDraft = $buildDraft->invoke($adapter, array(
+        'invoice' => array('id' => 1160, 'client_id' => '9'),
+        'transaction' => array('id' => '1', 'amount' => '1500.0000', 'currency' => 'JPY', 'transaction_id' => '0xjpy', 'reference_id' => 'inv_prec_1'),
+        'mapping' => array('paymos_invoice_id' => 'inv_prec_1', 'transaction_id' => '0xjpy'),
+    ));
+    assertSame('1500', $jpyDraft['amount_minor'], 'JPY amount_minor must be 1500 (NOT 150000!).');
+
+    $kwdDraft = $buildDraft->invoke($adapter, array(
+        'invoice' => array('id' => 1161, 'client_id' => '9'),
+        'transaction' => array('id' => '2', 'amount' => '10.1250', 'currency' => 'KWD', 'transaction_id' => '0xkwd', 'reference_id' => 'inv_prec_2'),
+        'mapping' => array('paymos_invoice_id' => 'inv_prec_2', 'transaction_id' => '0xkwd'),
+    ));
+    assertSame('10125', $kwdDraft['amount_minor'], 'KWD amount_minor must use 3 decimals (10125).');
+
+    // Fractional JPY (1500.5) must still fail precision validation
+    assertThrows(\RuntimeException::class, static fn () => $buildDraft->invoke($adapter, array(
+        'invoice' => array('id' => 1160, 'client_id' => '9'),
+        'transaction' => array('id' => '3', 'amount' => '1500.5', 'currency' => 'JPY'),
+        'mapping' => array(),
+    )), 'refund_native_precision_invalid');
+});
+
+runTest('11.17 Bug #18: Paymos::install(), MySQL InnoDB/utf8mb4 DDL across all 5 tables, and last-instance uninstall cleanup', function () {
+    $executedSql = array();
+    $inner = new InMemoryDbDriver();
+    $inner->driver = 'mysql';
+    $inner->existingTables = array();
+    $db = new class($inner, $executedSql) implements DbDriverInterface {
+        private $inner; public $executedSql;
+        public function __construct(InMemoryDbDriver $inner, array &$executedSql) {
+            $this->inner = $inner;
+            $this->executedSql = &$executedSql;
+        }
+        public function driverName(): string { return $this->inner->driverName(); }
+        public function inTransaction(): bool { return $this->inner->inTransaction(); }
+        public function tableExists(string $table): bool { return $this->inner->tableExists($table); }
+        public function execute(string $sql, array $params = array()): int {
+            $this->executedSql[] = $sql;
+            return $this->inner->execute($sql, $params);
+        }
+        public function fetchOne(string $sql, array $params = array()): ?array { return $this->inner->fetchOne($sql, $params); }
+        public function fetchAll(string $sql, array $params = array()): array { return $this->inner->fetchAll($sql, $params); }
+        public function insertUnique(string $table, array $columns, ?string $conflictColumn = null): bool { return $this->inner->insertUnique($table, $columns, $conflictColumn); }
+        public function casUpdate(string $table, array $set, array $where, array $conditions = array()): int { return $this->inner->casUpdate($table, $set, $where, $conditions); }
+        public function deleteExpired(string $table, string $column, int $now, int $limit = 100): int { return $this->inner->deleteExpired($table, $column, $now, $limit); }
+        public function beginTransaction(): void { $this->inner->beginTransaction(); }
+        public function commit(): bool { return $this->inner->commit(); }
+        public function rollBack(): void { $this->inner->rollBack(); }
+        public function acquireNamedLock(string $name, int $timeoutSeconds = 10): bool { return $this->inner->acquireNamedLock($name, $timeoutSeconds); }
+        public function isNamedLockOwned(string $name): bool { return $this->inner->isNamedLockOwned($name); }
+        public function releaseNamedLock(string $name): void { $this->inner->releaseNamedLock($name); }
+    };
+
+    $gw = new Paymos();
+    $gw->setDbDriver($db);
+    $gw->install();
+
+    $createStmts = array_values(array_filter($executedSql, static fn (string $s): bool => stripos($s, 'CREATE TABLE') === 0));
+    assertSame(5, count($createStmts), 'Paymos::install() must create all 5 tables eagerly.');
+    foreach ($createStmts as $stmt) {
+        assertTrue(strpos($stmt, 'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci') !== false, 'MySQL DDL missing InnoDB/utf8mb4: ' . $stmt);
+    }
+
+    // Store encrypted credentials and webhook receipt
+    $cred = new CredentialStore($db);
+    $cred->saveCredentials(sampleCredentials());
+    $ev = new PdoEventStore($db);
+    $ev->remember('evt_uninst_1', 3600);
+
+    $prev = Loader::$models;
+    try {
+        // Companion still installed -> Paymos::uninstall(..., true) MUST keep shared credentials/tables
+        Loader::$models['PluginManager'] = new class {
+            public function getByDir($dir, $companyId = null) { return array((object) array('id' => 1)); }
+        };
+        $gw->uninstall(1, true);
+        assertSame(true, $db->tableExists(CredentialStore::TABLE), 'Shared settings kept while companion plugin is still installed.');
+        assertSame(true, $cred->hasCredentials());
+
+        // Non-last instance -> keeps credentials
+        Loader::$models['PluginManager'] = new class {
+            public function getByDir($dir, $companyId = null) { return array(); }
+        };
+        $gw->uninstall(1, false);
+        assertSame(true, $cred->hasCredentials(), 'Non-last instance keeps credentials.');
+
+        // Last instance AND companion NOT installed -> purges secrets & drops operational tables!
+        $gw->uninstall(1, true);
+        assertSame(false, $db->tableExists(CredentialStore::TABLE), 'paymos_settings dropped when last component uninstalled.');
+        assertSame(false, $db->tableExists(PdoEventStore::TABLE), 'paymos_webhook_events dropped when last component uninstalled.');
+        assertSame(true, $db->tableExists(SnapshotStore::TABLE), 'Historical invoice snapshots preserved.');
+    } finally {
+        Loader::$models = $prev;
+    }
+});
+
+runTest('11.18 Bug #20: PaymosController::resolveBlestaBaseUrl() uses Companies::get()->hostname + WEBDIR and ignores untrusted HTTP_HOST / X-Forwarded-Proto', function () use ($pluginRoot) {
+    $probe = <<<'PHP'
+declare(strict_types=1);
+define('WEBDIR', '/billing/index.php/');
+class Configure {
+    public static array $v = ['Blesta.company_id' => '1', 'Blesta.gw_callback_url' => ''];
+    public static function get(string $k) { return self::$v[$k] ?? null; }
+}
+class AppController { public function preAction(): void {} }
+class Loader {
+    public static array $models = [];
+    public static function loadModels(object $h, array $ms): void {
+        foreach ($ms as $m) { if (isset(self::$models[$m])) $h->{$m} = self::$models[$m]; }
+    }
+}
+require_once $argv[1] . '/plugins/paymos/paymos_controller.php';
+$ctrl = new class extends PaymosController {
+    public function url(?string $o = null): string { return $this->resolveBlestaBaseUrl($o); }
+};
+
+// Case 1: No Companies model, attacker sends HTTP_HOST + X-Forwarded-Proto=https -> MUST return '' (never trust Host header!)
+$_SERVER['HTTP_HOST'] = 'evil.attacker.test';
+$_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
+unset($_SERVER['HTTPS'], $_SERVER['SERVER_PORT']);
+$c1 = $ctrl->url();
+
+// Case 2: Companies model returns authoritative hostname, HTTPS off, X-Forwarded-Proto=https -> MUST use http:// (cannot spoof HTTPS!) + strip /index.php from WEBDIR
+Loader::$models['Companies'] = new class {
+    public function get(int $id) { return (object) ['id' => $id, 'hostname' => 'portal.example.com']; }
+};
+$c2 = $ctrl->url();
+
+// Case 3: Real HTTPS on -> https://portal.example.com/billing
+$_SERVER['HTTPS'] = 'on';
+$c3 = $ctrl->url();
+
+echo json_encode([$c1, $c2, $c3]);
+PHP;
+    $tmp = tempnam(sys_get_temp_dir(), 'blesta_baseurl_');
+    file_put_contents($tmp, "<?php\n" . $probe);
+    $out = array();
+    $code = 0;
+    exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tmp) . ' ' . escapeshellarg($pluginRoot) . ' 2>&1', $out, $code);
+    @unlink($tmp);
+    assertSame(0, $code, 'resolveBlestaBaseUrl probe failed: ' . implode("\n", $out));
+    $res = json_decode(implode('', $out), true);
+    assertSame(array('', 'http://portal.example.com/billing', 'https://portal.example.com/billing'), $res);
+});
+
+runTest('11.19 Bug #21: Reconciler 540s throttle, non-blocking reconcile advisory lock, and <24h paid_late sweep', function () {
+    assertSame(540, Reconciler::THROTTLE_SECONDS, 'Throttle must be 540s (< 600s 10-min cron interval).');
+
+    $db = new InMemoryDbDriver();
+    $now = 1765150000;
+    $clock = static function () use (&$now): int { return $now; };
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $snapshots = new SnapshotStore($db, $clock);
+    $eventStore = new PdoEventStore($db, $clock);
+
+    // Recent (<24h) expired snapshot with paid_late_noted = null
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1170_r0',
+        'paymos_invoice_id' => 'inv_late_1170',
+        'platform_ref' => 'inv_1170',
+        'blesta_invoice_id' => 1170,
+        'client_id' => '40',
+        'amount' => '35',
+        'status' => 'expired',
+        'final_status' => 'expired',
+        'paid_late_noted' => null,
+        'created_at' => $now - 3600,
+    ));
+
+    $notes = array();
+    $lateInvoice = sandboxInvoice('inv_late_1170', 'blesta_inv_1170_r0', 'expired', '35', array('paid_late_at' => $now - 60));
+    $transport = new SpyTransport(static fn (): HttpResponse => jsonResponse(200, $lateInvoice));
+    $proc = new CallbackProcessor($config, $snapshots, $eventStore, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), null, null, null, $clock, null, function (array $s, string $t, string $b) use (&$notes): bool {
+        $notes[] = $t;
+        return true;
+    });
+    $reconciler = new Reconciler($config, $credStore, $snapshots, $proc, static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport), $clock);
+
+    // Contended reconcile lock -> skips cleanly without running
+    $db->externallyHeldLocks['paymos-blesta-reconcile'] = true;
+    $lockedRun = $reconciler->run($now);
+    assertSame(false, $lockedRun['ran'], 'Busy reconcile lock must skip cleanly.');
+    unset($db->externallyHeldLocks['paymos-blesta-reconcile']);
+
+    // Unlocked run sweeps expired invoice and records paid_late_noted + native note
+    $r1 = $reconciler->run($now);
+    assertSame(true, $r1['ran']);
+    assertSame(1, $r1['checked']);
+    assertTrue(!empty($snapshots->findByInvoiceId('inv_late_1170')['paid_late_noted']), 'Cron paid_late sweep must mark paid_late_noted.');
+    assertSame(1, count($notes), 'Cron paid_late sweep must write native Blesta note.');
+
+    // Firing at +550s (within 10-minute cron jitter) MUST run (not skip every other tick!)
+    $now += 550;
+    $r2 = $reconciler->run($now);
+    assertSame(true, $r2['ran'], 'Reconciler must run at +550s.');
+    assertSame(0, $r2['checked'], 'Already-noted late invoice is excluded from future sweeps.');
+});
+
+runTest('11.20 Bug #22: SnapshotStore::updateMetaFlag() uses optimistic CAS retry to merge concurrent metadata updates', function () {
+    $inner = new InMemoryDbDriver();
+    $snapshots = new SnapshotStore($inner);
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1180_r0',
+        'paymos_invoice_id' => 'inv_cas_1180',
+        'payload_meta' => json_encode(array('initial' => 1)),
+    ));
+
+    // Inject a competing writer right before the first casUpdate() so attempt #0 conflicts and attempt #1 retries!
+    $injected = false;
+    $racingDb = new class($inner, $injected) implements DbDriverInterface {
+        private $inner; public $injected;
+        public function __construct(InMemoryDbDriver $inner, bool &$injected) { $this->inner = $inner; $this->injected = &$injected; }
+        public function driverName(): string { return $this->inner->driverName(); }
+        public function inTransaction(): bool { return $this->inner->inTransaction(); }
+        public function tableExists(string $table): bool { return $this->inner->tableExists($table); }
+        public function execute(string $sql, array $params = array()): int { return $this->inner->execute($sql, $params); }
+        public function fetchOne(string $sql, array $params = array()): ?array { return $this->inner->fetchOne($sql, $params); }
+        public function fetchAll(string $sql, array $params = array()): array { return $this->inner->fetchAll($sql, $params); }
+        public function insertUnique(string $table, array $columns, ?string $conflictColumn = null): bool { return $this->inner->insertUnique($table, $columns, $conflictColumn); }
+        public function casUpdate(string $table, array $set, array $where, array $conditions = array()): int {
+            if (!$this->injected && $table === SnapshotStore::TABLE && array_key_exists('payload_meta', $where)) {
+                $this->injected = true;
+                // Concurrent writer adds 'peer_flag' before our CAS runs
+                $this->inner->tables[SnapshotStore::TABLE]['blesta_inv_1180_r0']['payload_meta'] = (string) json_encode(array('initial' => 1, 'peer_flag' => 'kept'));
+            }
+            return $this->inner->casUpdate($table, $set, $where, $conditions);
+        }
+        public function deleteExpired(string $table, string $column, int $now, int $limit = 100): int { return $this->inner->deleteExpired($table, $column, $now, $limit); }
+        public function beginTransaction(): void { $this->inner->beginTransaction(); }
+        public function commit(): bool { return $this->inner->commit(); }
+        public function rollBack(): void { $this->inner->rollBack(); }
+        public function acquireNamedLock(string $name, int $timeoutSeconds = 10): bool { return $this->inner->acquireNamedLock($name, $timeoutSeconds); }
+        public function isNamedLockOwned(string $name): bool { return $this->inner->isNamedLockOwned($name); }
+        public function releaseNamedLock(string $name): void { $this->inner->releaseNamedLock($name); }
+    };
+
+    $racingSnapshots = new SnapshotStore($racingDb);
+    $racingSnapshots->updateMetaFlag('blesta_inv_1180_r0', 'our_flag', true);
+    assertSame(true, $injected, 'Simulated concurrent conflict occurred.');
+
+    $finalMeta = SnapshotStore::decodeMeta($snapshots->findByExternalOrderId('blesta_inv_1180_r0')['payload_meta']);
+    assertSame(1, $finalMeta['initial'] ?? null);
+    assertSame('kept', $finalMeta['peer_flag'] ?? null, 'Concurrent writer key MUST NOT be clobbered.');
+    assertSame(true, $finalMeta['our_flag'] ?? null, 'Our retried CAS update must persist.');
+});
+
+runTest('11.21 Bug #23: Production Autoloader::resolveSdkRoots() isolates bundled vendor SDK and ignores PAYMOS_SDK_SRC/parent dirs', function () {
+    $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'paymos_autoload_test_' . bin2hex(random_bytes(4));
+    $bundled = $tmpDir . DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR . 'paymos' . DIRECTORY_SEPARATOR . 'php-sdk' . DIRECTORY_SEPARATOR . 'src';
+    mkdir($bundled, 0777, true);
+    $prevEnv = getenv('PAYMOS_SDK_SRC');
+    putenv('PAYMOS_SDK_SRC=/tmp/untrusted-sdk-override');
+    try {
+        $roots = Autoloader::resolveSdkRoots($tmpDir);
+        assertSame(array($tmpDir . '/vendor/paymos/php-sdk/src'), $roots, 'When bundled SDK exists, Autoloader MUST return ONLY the bundled SDK root.');
+    } finally {
+        if ($prevEnv === false) {
+            putenv('PAYMOS_SDK_SRC');
+        } else {
+            putenv('PAYMOS_SDK_SRC=' . $prevEnv);
+        }
+        @rmdir($bundled);
+        @rmdir(dirname($bundled));
+        @rmdir(dirname($bundled, 2));
+        @rmdir(dirname($bundled, 3));
+        @rmdir($tmpDir);
+    }
+});
+
+runTest('11.22 Bugs #24, #25, #26, #28: AJAX headers/error handling, scrubbed resolveConfig errors, RFC 8628 slow_down backoff, UTF-8 button_text, and credit-only <ul> omission', function () use ($gatewayRoot) {
+    // Bug #24 (AdminRefunds AJAX) + Bug #28 (no empty <ul> when all recent paid snapshots are credit top-ups)
+    $db = new InMemoryDbDriver();
+    $snapshots = new SnapshotStore($db);
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_amt_topup_only_r0',
+        'paymos_invoice_id' => 'inv_topup_only',
+        'platform_ref' => 'amt_abcdef1234567890abcdef12',
+        'blesta_invoice_id' => null,
+        'payload_meta' => json_encode(array('invoices' => array())),
+        'amount' => '25',
+        'status' => 'paid',
+        'final_status' => 'paid',
+    ));
+
+    $ctrl = new AdminRefunds();
+    $ctrl->setDbDriver($db);
+    $ctrl->setStaffAuthenticator(static fn (): bool => true);
+    $page = $ctrl->handleIndexPage(0, 'en_us');
+    assertTrue(strpos($page['html'], 'paymos-refunds-recent') === false, 'Bug #28: Must NOT render empty <ul> when all recent paid snapshots are credit top-ups.');
+    assertTrue(strpos($page['html'], '"X-Requested-With":"XMLHttpRequest"') !== false, 'Bug #24: AdminRefunds AJAX must include X-Requested-With header.');
+    assertTrue(strpos($page['html'], 'application/json') !== false, 'Bug #24: AdminRefunds AJAX must check response content-type before r.json().');
+
+    // Bug #24 (Paymos::resolveConfig() never leaks raw exception text in Input errors)
+    $innerBroken = new InMemoryDbDriver();
+    $brokenDb = new class($innerBroken) implements DbDriverInterface {
+        private $inner;
+        public function __construct(InMemoryDbDriver $inner) { $this->inner = $inner; }
+        public function driverName(): string { return $this->inner->driverName(); }
+        public function inTransaction(): bool { return $this->inner->inTransaction(); }
+        public function tableExists(string $table): bool { return $this->inner->tableExists($table); }
+        public function execute(string $sql, array $params = array()): int { return $this->inner->execute($sql, $params); }
+        public function fetchOne(string $sql, array $params = array()): ?array {
+            throw new \RuntimeException('INTERNAL_SQL_SECRET_STACK_DETAIL_12345');
+        }
+        public function fetchAll(string $sql, array $params = array()): array { return $this->inner->fetchAll($sql, $params); }
+        public function insertUnique(string $table, array $columns, ?string $conflictColumn = null): bool { return $this->inner->insertUnique($table, $columns, $conflictColumn); }
+        public function casUpdate(string $table, array $set, array $where, array $conditions = array()): int { return $this->inner->casUpdate($table, $set, $where, $conditions); }
+        public function deleteExpired(string $table, string $column, int $now, int $limit = 100): int { return $this->inner->deleteExpired($table, $column, $now, $limit); }
+        public function beginTransaction(): void { $this->inner->beginTransaction(); }
+        public function commit(): bool { return $this->inner->commit(); }
+        public function rollBack(): void { $this->inner->rollBack(); }
+        public function acquireNamedLock(string $name, int $timeoutSeconds = 10): bool { return $this->inner->acquireNamedLock($name, $timeoutSeconds); }
+        public function isNamedLockOwned(string $name): bool { return $this->inner->isNamedLockOwned($name); }
+        public function releaseNamedLock(string $name): void { $this->inner->releaseNamedLock($name); }
+    };
+    $gw = new Paymos();
+    $gw->setDbDriver($brokenDb);
+    $gw->setMeta(array('mode' => 'sandbox'));
+    assertSame('', $gw->buildProcess(array('client_id' => '9'), '10', array()));
+    $errMsg = (string) ($gw->errors()['config']['invalid'] ?? '');
+    assertSame(Translation::text('Paymos.!error.checkout.failed', 'en_us'), $errMsg, 'Runtime config failure must show translated safe error.');
+    assertTrue(strpos($errMsg, 'INTERNAL_SQL_SECRET_STACK_DETAIL_12345') === false, 'Raw exception must never be exposed in Input errors.');
+
+    // Disconnected store shows translated not_connected message
+    $gwEmpty = new Paymos();
+    $gwEmpty->setDbDriver(new InMemoryDbDriver());
+    $gwEmpty->setMeta(array('mode' => 'sandbox'));
+    assertSame('', $gwEmpty->buildProcess(array('client_id' => '9'), '10', array()));
+    assertSame(Translation::text('Paymos.!error.not_connected', 'en_us'), $gwEmpty->errors()['config']['invalid'] ?? null);
+
+    // Bug #25 (settings.pdt persistent slow_down backoff & error display even when popup blocked)
+    $settingsSrc = (string) file_get_contents($gatewayRoot . DIRECTORY_SEPARATOR . 'views' . DIRECTORY_SEPARATOR . 'default' . DIRECTORY_SEPARATOR . 'settings.pdt');
+    assertTrue(strpos($settingsSrc, 'intervalMs += 5000;') !== false, 'Bug #25: slow_down must persistently mutate intervalMs += 5000.');
+    assertTrue(strpos($settingsSrc, 'paymos-connect-error') !== false, 'Bug #25: Poll error must still render when manual === true.');
+
+    // Bug #26 (UTF-8 multi-byte button_text character length validation)
+    $cyrillic60 = str_repeat('О', 60); // 120 UTF-8 bytes, 60 characters -> MUST PASS!
+    $cjk40 = str_repeat('付', 40); // 120 UTF-8 bytes, 40 characters -> MUST PASS!
+    $cyrillic101 = str_repeat('О', 101); // 101 characters -> MUST FAIL!
+    assertSame(array(), Config::validateMeta(array('mode' => 'sandbox', 'button_text' => $cyrillic60)), '60 Cyrillic chars (120 bytes) must be valid.');
+    assertSame(array(), Config::validateMeta(array('mode' => 'sandbox', 'button_text' => $cjk40)), '40 CJK chars (120 bytes) must be valid.');
+    $tooLong = Config::validateMeta(array('mode' => 'sandbox', 'button_text' => $cyrillic101));
+    assertTrue(isset($tooLong['button_text']), '101 Cyrillic chars must fail length validation.');
 });
 
 echo "\nBlesta test summary: {$passed} passed, {$failed} failed.\n";

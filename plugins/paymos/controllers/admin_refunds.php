@@ -127,34 +127,43 @@ class AdminRefunds extends PaymosController
             $html .= '<p class="paymos-refunds-error">' . $e($error) . '</p>';
         }
 
+        $recentInvoiceItems = array();
+        foreach ($recentPaid as $snap) {
+            $meta = SnapshotStore::decodeMeta(isset($snap['payload_meta']) ? (string) $snap['payload_meta'] : null);
+            $blestaId = isset($snap['blesta_invoice_id']) && is_numeric($snap['blesta_invoice_id'])
+                ? (int) $snap['blesta_invoice_id']
+                : 0;
+            if ($blestaId <= 0 && isset($meta['blesta_invoice_id']) && is_numeric($meta['blesta_invoice_id'])) {
+                $blestaId = (int) $meta['blesta_invoice_id'];
+            }
+            if ($blestaId <= 0 && isset($meta['invoices'][0]['id']) && is_numeric($meta['invoices'][0]['id'])) {
+                $blestaId = (int) $meta['invoices'][0]['id'];
+            }
+            if ($blestaId <= 0 && isset($snap['platform_ref']) && is_string($snap['platform_ref'])
+                && preg_match('/\Ainv_([1-9][0-9]*)\z/', $snap['platform_ref'], $m) === 1) {
+                $blestaId = (int) $m[1];
+            }
+            if ($blestaId <= 0) {
+                continue;
+            }
+            $recentInvoiceItems[] = array(
+                'id' => $blestaId,
+                'amount' => (string) ($snap['amount'] ?? ''),
+                'currency' => (string) ($snap['currency'] ?? ''),
+                'status' => (string) ($snap['final_status'] ?? $snap['status'] ?? 'paid'),
+            );
+        }
+
         if ($panel !== null && isset($panel['html']) && is_string($panel['html'])) {
             $html .= $panel['html'];
             $html .= '<div id="paymos-refund-feedback" role="status" aria-live="polite"></div>';
-        } elseif (count($recentPaid) > 0) {
+        } elseif (count($recentInvoiceItems) > 0) {
             $html .= '<ul class="paymos-refunds-recent">';
-            foreach ($recentPaid as $snap) {
-                $meta = SnapshotStore::decodeMeta(isset($snap['payload_meta']) ? (string) $snap['payload_meta'] : null);
-                $blestaId = isset($snap['blesta_invoice_id']) && is_numeric($snap['blesta_invoice_id'])
-                    ? (int) $snap['blesta_invoice_id']
-                    : 0;
-                if ($blestaId <= 0 && isset($meta['blesta_invoice_id']) && is_numeric($meta['blesta_invoice_id'])) {
-                    $blestaId = (int) $meta['blesta_invoice_id'];
-                }
-                if ($blestaId <= 0 && isset($meta['invoices'][0]['id']) && is_numeric($meta['invoices'][0]['id'])) {
-                    $blestaId = (int) $meta['invoices'][0]['id'];
-                }
-                if ($blestaId <= 0 && isset($snap['platform_ref']) && is_string($snap['platform_ref'])
-                    && preg_match('/\Ainv_([1-9][0-9]*)\z/', $snap['platform_ref'], $m) === 1) {
-                    $blestaId = (int) $m[1];
-                }
-                if ($blestaId <= 0) {
-                    continue;
-                }
-                $statusLabel = (string) ($snap['final_status'] ?? $snap['status'] ?? 'paid');
-                $html .= '<li><a href="' . $e($indexUrl . '?invoice_id=' . $blestaId) . '">'
-                    . $e(strtr(Translation::text('Paymos.refunds.recent_invoice', $lang), array('{id}' => (string) $blestaId)))
-                    . ' (' . $e((string) ($snap['amount'] ?? '')) . ' ' . $e((string) ($snap['currency'] ?? ''))
-                    . ' — ' . $e($statusLabel) . ')</a></li>';
+            foreach ($recentInvoiceItems as $item) {
+                $html .= '<li><a href="' . $e($indexUrl . '?invoice_id=' . $item['id']) . '">'
+                    . $e(strtr(Translation::text('Paymos.refunds.recent_invoice', $lang), array('{id}' => (string) $item['id'])))
+                    . ' (' . $e($item['amount']) . ' ' . $e($item['currency'])
+                    . ' — ' . $e($item['status']) . ')</a></li>';
             }
             $html .= '</ul>';
         }
@@ -178,9 +187,9 @@ class AdminRefunds extends PaymosController
             . 'if(!submitUrl||!invId||!mode||!token){return;}'
             . 'btn.disabled=true;'
             . 'var body=new URLSearchParams({invoice_id:invId,paymos_invoice_id:payId,mode:mode,request_token:token,_csrf_token:csrf});'
-            . 'fetch(submitUrl,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/x-www-form-urlencoded","X-CSRF-Token":csrf},body:body.toString()})'
-            . '.then(function(r){return r.json().then(function(d){return {ok:r.ok,data:d};});})'
-            . '.then(function(res){if(fb){fb.textContent=res.ok?tStatus.replace("{status}",res.data.cash_state):(res.data&&res.data.error?res.data.error:tFailed);}if(res.ok){window.location.reload();}else{btn.disabled=false;}})'
+            . 'fetch(submitUrl,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/x-www-form-urlencoded","X-CSRF-Token":csrf,"X-Requested-With":"XMLHttpRequest"},body:body.toString()})'
+            . '.then(function(r){var ct=(r.headers&&r.headers.get)?(r.headers.get("content-type")||""):"";if(ct.toLowerCase().indexOf("application/json")===-1){return {ok:false,data:null};}return r.json().then(function(d){return {ok:r.ok,data:d};},function(){return {ok:false,data:null};});})'
+            . '.then(function(res){if(fb){fb.textContent=(res.ok&&res.data&&res.data.cash_state)?tStatus.replace("{status}",res.data.cash_state):(res.data&&res.data.error?res.data.error:tFailed);}if(res.ok){window.location.reload();}else{btn.disabled=false;}})'
             . '.catch(function(){if(fb){fb.textContent=tNetwork;}btn.disabled=false;});'
             . '});})();</script>';
         $html .= '</div>';

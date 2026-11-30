@@ -16,6 +16,7 @@ if (is_file($paymosGatewayAutoloader)) {
 }
 
 use Paymos\Client;
+use Paymos\Plugin\AmountGuard;
 use PaymosBlesta\BillingState;
 use PaymosBlesta\CallbackProcessor;
 use PaymosBlesta\Config;
@@ -62,6 +63,9 @@ class PaymosPlugin extends Plugin
     /** @var callable|null */
     private $refundNativeHandler;
 
+    /** @var callable|null */
+    private $transactionLookup;
+
     /** @var array<string, mixed>|null */
     private $metaOverride;
 
@@ -70,10 +74,10 @@ class PaymosPlugin extends Plugin
 
     public function __construct()
     {
-        $this->loadConfig(__DIR__ . DIRECTORY_SEPARATOR . 'config.json');
         if (class_exists('Language') && method_exists('Language', 'loadLang')) {
             Language::loadLang('paymos_plugin', null, __DIR__ . DIRECTORY_SEPARATOR . 'language' . DIRECTORY_SEPARATOR);
         }
+        $this->loadConfig(__DIR__ . DIRECTORY_SEPARATOR . 'config.json');
     }
 
     public function setDbDriver(DbDriverInterface $driver): void
@@ -109,6 +113,11 @@ class PaymosPlugin extends Plugin
     public function setRefundNativeHandler(callable $handler): void
     {
         $this->refundNativeHandler = $handler;
+    }
+
+    public function setTransactionLookup(callable $lookup): void
+    {
+        $this->transactionLookup = $lookup;
     }
 
     /**
@@ -168,6 +177,14 @@ class PaymosPlugin extends Plugin
     public function uninstall($plugin_id, $last_instance): void
     {
         $this->unregisterCronTask((bool) $last_instance);
+
+        if ((bool) $last_instance && !$this->isGatewayInstalled()) {
+            try {
+                CredentialStore::purgeOperationalStorage($this->resolveDbDriver());
+            } catch (\Throwable $e) {
+                $this->log('plugin.uninstall_cleanup_error', array('error' => $e->getMessage()), 'warning');
+            }
+        }
     }
 
     /**
@@ -260,6 +277,11 @@ class PaymosPlugin extends Plugin
             return $summary;
         }
 
+        if (!StaffPermissions::isPrimaryCompany()) {
+            $this->log('cron.company_unsupported', array('company_id' => StaffPermissions::companyId()), 'warning');
+            return $summary;
+        }
+
         $driver = $this->resolveDbDriver();
         $credentialStore = new CredentialStore($driver, $this->keyMaterialProvider, $this->clock);
 
@@ -306,7 +328,8 @@ class PaymosPlugin extends Plugin
                 $this->resolvePaymentApplier(),
                 $this->clock,
                 $logger,
-                CallbackProcessor::blestaClientNoteWriter()
+                CallbackProcessor::blestaClientNoteWriter(),
+                $this->resolveTransactionLookup()
             );
 
             $reconciler = new Reconciler(
@@ -347,9 +370,7 @@ class PaymosPlugin extends Plugin
                 $host = new \stdClass();
                 \Loader::loadModels($host, array('GatewayManager'));
                 if (isset($host->GatewayManager) && method_exists($host->GatewayManager, 'getByClass')) {
-                    $companyId = class_exists('Configure') && method_exists('Configure', 'get')
-                        ? (int) (\Configure::get('Blesta.company_id') ?: 1)
-                        : 1;
+                    $companyId = StaffPermissions::companyId();
                     $gateways = $host->GatewayManager->getByClass('paymos', $companyId);
                     if (is_array($gateways) && isset($gateways[0]->meta) && is_array($gateways[0]->meta)) {
                         $meta = array();
@@ -415,9 +436,7 @@ class PaymosPlugin extends Plugin
 
             $gatewayId = null;
             if (isset($host->GatewayManager) && method_exists($host->GatewayManager, 'getByClass')) {
-                $companyId = class_exists('Configure') && method_exists('Configure', 'get')
-                    ? (int) (\Configure::get('Blesta.company_id') ?: 1)
-                    : 1;
+                $companyId = StaffPermissions::companyId();
                 $gateways = $host->GatewayManager->getByClass('paymos', $companyId);
                 if (is_array($gateways) && isset($gateways[0]->id) && is_numeric($gateways[0]->id)) {
                     $gatewayId = (int) $gateways[0]->id;
@@ -438,18 +457,69 @@ class PaymosPlugin extends Plugin
             }
 
             // Blesta keys gateway payments by transaction_id + gateway (GatewayPayments::processNotification):
-            // a payment the webhook already handed to Blesta is not added again.
-            if (method_exists($host->Transactions, 'getByTransactionId')
-                && $host->Transactions->getByTransactionId($transaction['transaction_id'], null, $gatewayId)) {
+            // a payment already recorded is not added again, but any unapplied invoice allocations are completed.
+            $existing = method_exists($host->Transactions, 'getByTransactionId')
+                ? $host->Transactions->getByTransactionId($transaction['transaction_id'], null, $gatewayId)
+                : null;
+            if (is_object($existing)) {
+                if (isset($existing->id) && is_numeric($existing->id)
+                    && method_exists($host->Transactions, 'apply')
+                    && method_exists($host->Transactions, 'getApplied')
+                    && !empty($transaction['invoices'])) {
+                    $appliedByInvoice = array();
+                    $appliedRows = $host->Transactions->getApplied((int) $existing->id);
+                    if (is_array($appliedRows)) {
+                        foreach ($appliedRows as $appliedRow) {
+                            if (!is_object($appliedRow) || !isset($appliedRow->invoice_id)) {
+                                continue;
+                            }
+                            $invId = (int) $appliedRow->invoice_id;
+                            $rawApplied = $appliedRow->applied_amount ?? ($appliedRow->amount ?? null);
+                            $normApplied = $rawApplied !== null ? AmountGuard::normalizeDecimal($rawApplied) : null;
+                            if ($invId > 0 && $normApplied !== null) {
+                                $appliedByInvoice[$invId] = isset($appliedByInvoice[$invId])
+                                    ? BillingState::addDecimals($appliedByInvoice[$invId], $normApplied)
+                                    : $normApplied;
+                            }
+                        }
+                    }
+
+                    $remaining = array();
+                    foreach ($transaction['invoices'] as $inv) {
+                        if (!isset($inv['id'], $inv['amount'])) {
+                            continue;
+                        }
+                        $invId = (int) $inv['id'];
+                        $target = AmountGuard::normalizeDecimal($inv['amount']);
+                        if ($invId <= 0 || $target === null || $target === '0' || $target[0] === '-') {
+                            continue;
+                        }
+                        $already = $appliedByInvoice[$invId] ?? '0';
+                        $delta = $already === '0' ? $target : BillingState::addDecimals($target, '-' . $already);
+                        if ($delta !== '0' && $delta[0] !== '-') {
+                            $remaining[] = array('invoice_id' => $invId, 'amount' => $delta);
+                        }
+                    }
+
+                    if (count($remaining) > 0) {
+                        $host->Transactions->apply((int) $existing->id, array('amounts' => $remaining));
+                        $applyErrors = method_exists($host->Transactions, 'errors') ? $host->Transactions->errors() : null;
+                        if (!empty($applyErrors)) {
+                            throw new \RuntimeException(
+                                'Blesta did not apply the Paymos transaction. ' . (string) json_encode($applyErrors)
+                            );
+                        }
+                    }
+                }
                 return;
             }
 
             $txId = $host->Transactions->add($txVars);
-            if (!$txId) {
-                $errors = method_exists($host->Transactions, 'errors') ? $host->Transactions->errors() : null;
+            $addErrors = method_exists($host->Transactions, 'errors') ? $host->Transactions->errors() : null;
+            if (!$txId || !empty($addErrors)) {
                 throw new \RuntimeException(
                     'Blesta did not record the Paymos transaction.'
-                    . (!empty($errors) ? ' ' . (string) json_encode($errors) : '')
+                    . (!empty($addErrors) ? ' ' . (string) json_encode($addErrors) : '')
                 );
             }
 
@@ -462,9 +532,44 @@ class PaymosPlugin extends Plugin
                 }
                 if (count($amounts) > 0) {
                     $host->Transactions->apply($txId, array('amounts' => $amounts));
+                    $applyErrors = method_exists($host->Transactions, 'errors') ? $host->Transactions->errors() : null;
+                    if (!empty($applyErrors)) {
+                        throw new \RuntimeException(
+                            'Blesta did not apply the Paymos transaction. ' . (string) json_encode($applyErrors)
+                        );
+                    }
                 }
             }
         };
+    }
+
+    private function resolveTransactionLookup(): callable
+    {
+        if ($this->transactionLookup !== null) {
+            return $this->transactionLookup;
+        }
+
+        return CallbackProcessor::blestaTransactionLookup();
+    }
+
+    private function isGatewayInstalled(): bool
+    {
+        if (!class_exists('Loader') || !method_exists('Loader', 'loadModels')) {
+            return false;
+        }
+
+        try {
+            $host = new \stdClass();
+            \Loader::loadModels($host, array('GatewayManager'));
+            if (isset($host->GatewayManager) && method_exists($host->GatewayManager, 'getByClass')) {
+                $gateways = $host->GatewayManager->getByClass('paymos', StaffPermissions::companyId());
+                return is_array($gateways) && count($gateways) > 0;
+            }
+        } catch (\Throwable $e) {
+            return true;
+        }
+
+        return false;
     }
 
     private function resolveDbDriver(): DbDriverInterface

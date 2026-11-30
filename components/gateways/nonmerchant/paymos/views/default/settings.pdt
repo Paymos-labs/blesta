@@ -1,5 +1,6 @@
 <?php
 $isConnected = !empty($is_connected);
+$companyUnsupported = !empty($company_unsupported);
 $connectUrl = isset($connect_url) && is_string($connect_url) ? $connect_url : '/admin/plugin/paymos/admin_connect/';
 $csrfToken = isset($csrf_token) && is_string($csrf_token) ? $csrf_token : '';
 $webhookUrl = isset($webhook_url) && is_string($webhook_url) ? $webhook_url : '/callback/gw/1/paymos/';
@@ -15,6 +16,11 @@ $connectLabels = isset($connect_labels) && is_array($connect_labels) ? $connect_
 );
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE;
 ?>
+<?php if ($companyUnsupported) : ?>
+<div class="alert alert-danger paymos-company-unsupported" role="alert">
+    <?php echo $this->Html->safe($this->_('Paymos.!error.company_unsupported', true)); ?>
+</div>
+<?php endif; ?>
 <div class="mb-3">
     <label class="form-label"><?php echo $this->Html->safe($this->_('Paymos.connection', true)); ?></label>
     <div id="paymos-connect-panel" class="paymos-connect-panel border rounded p-3 bg-body-tertiary">
@@ -33,6 +39,7 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_
                     class="btn btn-primary btn-sm"
                     data-connect-url="<?php echo $this->Html->safe($connectUrl); ?>"
                     data-csrf-token="<?php echo $this->Html->safe($csrfToken); ?>"
+                    <?php echo $companyUnsupported ? 'disabled="disabled"' : ''; ?>
                 ><?php echo $this->Html->safe($isConnected ? $connectLabels['reconnect'] : $connectLabels['button']); ?></button>
             </div>
         </div>
@@ -97,9 +104,15 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_
             headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
             body: body.toString()
         }).then(function(res){
+            var ct = (res.headers && res.headers.get) ? (res.headers.get('content-type') || '') : '';
+            if (ct.toLowerCase().indexOf('application/json') === -1) {
+                throw new Error(labels.failed);
+            }
             return res.json().then(function(data){
                 if (!res.ok) { throw new Error((data && data.error) ? data.error : labels.failed); }
                 return data;
+            }, function(){
+                throw new Error(labels.failed);
             });
         });
     }
@@ -135,9 +148,23 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_
                         window.location.reload();
                         return;
                     }
-                    setTimeout(poll, (p && p.status === 'slow_down') ? intervalMs + 5000 : intervalMs);
-                }).catch(function(){
-                    if (!manual) { statusEl.textContent = labels.failed; }
+                    if (p && p.status === 'slow_down') {
+                        intervalMs += 5000;
+                    }
+                    setTimeout(poll, intervalMs);
+                }).catch(function(err){
+                    var errMsg = (err && err.message) ? err.message : labels.failed;
+                    if (manual) {
+                        var errEl = statusEl.querySelector('.paymos-connect-error');
+                        if (!errEl) {
+                            errEl = document.createElement('div');
+                            errEl.className = 'paymos-connect-error text-danger mt-1';
+                            statusEl.appendChild(errEl);
+                        }
+                        errEl.textContent = errMsg;
+                    } else {
+                        statusEl.textContent = errMsg;
+                    }
                     btn.disabled = false;
                 });
             }, intervalMs);

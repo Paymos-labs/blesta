@@ -20,6 +20,7 @@ use PaymosBlesta\PdoEventStore;
 use PaymosBlesta\RefundAdapter;
 use PaymosBlesta\RefundIntentStore;
 use PaymosBlesta\SnapshotStore;
+use PaymosBlesta\StaffPermissions;
 use PaymosBlesta\Translation;
 
 /**
@@ -78,9 +79,37 @@ class Paymos extends NonmerchantGateway
 
     public function __construct()
     {
+        Language::loadLang('paymos', null, __DIR__ . DIRECTORY_SEPARATOR . 'language' . DIRECTORY_SEPARATOR);
         $this->loadConfig(__DIR__ . DIRECTORY_SEPARATOR . 'config.json');
         Loader::loadComponents($this, array('Input'));
-        Language::loadLang('paymos', null, __DIR__ . DIRECTORY_SEPARATOR . 'language' . DIRECTORY_SEPARATOR);
+    }
+
+    /**
+     * Eagerly ensure Paymos storage tables outside any active DB transaction.
+     */
+    public function install(): void
+    {
+        $this->ensureStorageSchemasSafe();
+    }
+
+    /**
+     * Clean up encrypted secrets and operational tables when the last gateway instance
+     * is uninstalled and the companion plugin is no longer installed.
+     *
+     * @param int $gateway_id
+     * @param bool $last_instance
+     */
+    public function uninstall($gateway_id, $last_instance): void
+    {
+        if (!(bool) $last_instance || $this->isCompanionPluginInstalled()) {
+            return;
+        }
+
+        try {
+            CredentialStore::purgeOperationalStorage($this->resolveDbDriver());
+        } catch (\Throwable $e) {
+            // Defer cleanly if DB component is unavailable in isolated contexts.
+        }
     }
 
     public function setDbDriver(DbDriverInterface $driver): void
@@ -175,13 +204,16 @@ class Paymos extends NonmerchantGateway
     {
         $rawMeta = is_array($meta) ? $meta : $this->meta;
         $safeMeta = Config::sanitizeMetaForStorage($rawMeta);
+        $companySupported = StaffPermissions::isPrimaryCompany();
 
         $isConnected = false;
-        try {
-            $store = $this->createCredentialStore();
-            $isConnected = $store->hasCredentials();
-        } catch (\Throwable $e) {
-            $isConnected = false;
+        if ($companySupported) {
+            try {
+                $store = $this->createCredentialStore();
+                $isConnected = $store->hasCredentials();
+            } catch (\Throwable $e) {
+                $isConnected = false;
+            }
         }
 
         $this->view = $this->makeView('settings', 'default', $this->relativeViewPath());
@@ -189,6 +221,7 @@ class Paymos extends NonmerchantGateway
 
         $this->view->set('meta', $safeMeta);
         $this->view->set('is_connected', $isConnected);
+        $this->view->set('company_unsupported', !$companySupported);
         $this->view->set('modes', array(
             Config::ENV_SANDBOX => Language::_('Paymos.mode.sandbox', true),
             Config::ENV_LIVE => Language::_('Paymos.mode.live', true),
@@ -219,6 +252,15 @@ class Paymos extends NonmerchantGateway
     public function editSettings(array $meta): array
     {
         $sanitized = Config::sanitizeMetaForStorage($meta);
+        if (!StaffPermissions::isPrimaryCompany()) {
+            $this->Input->setErrors(array(
+                'company' => array(
+                    'unsupported' => Translation::text('Paymos.!error.company_unsupported'),
+                ),
+            ));
+            return $sanitized;
+        }
+
         $validationErrors = Config::validateMeta($sanitized);
 
         if (count($validationErrors) > 0) {
@@ -266,6 +308,21 @@ class Paymos extends NonmerchantGateway
         ?array $options = null
     ): string {
         $locale = Translation::detectLocale();
+        if (!StaffPermissions::isPrimaryCompany()) {
+            $this->Input->setErrors(array(
+                'company' => array('unsupported' => Translation::text('Paymos.!error.company_unsupported', $locale)),
+            ));
+            return '';
+        }
+
+        $invoiceAmounts = is_array($invoice_amounts) ? $invoice_amounts : array();
+        if (!$this->verifyInvoicesBelongToPrimaryCompany($invoiceAmounts)) {
+            $this->Input->setErrors(array(
+                'company' => array('unsupported' => Translation::text('Paymos.!error.company_unsupported', $locale)),
+            ));
+            return '';
+        }
+
         $config = $this->resolveConfig();
         if ($config === null) {
             return '';
@@ -276,7 +333,6 @@ class Paymos extends NonmerchantGateway
             $clientId = isset($contact_info['client_id']) && is_scalar($contact_info['client_id'])
                 ? trim((string) $contact_info['client_id'])
                 : '';
-            $invoiceAmounts = is_array($invoice_amounts) ? $invoice_amounts : array();
             $checkoutOptions = is_array($options) ? $options : array();
             if (!isset($checkoutOptions['invoice_total'])) {
                 // Blesta lets the client pay part of an invoice or add account credit, so the
@@ -333,6 +389,24 @@ class Paymos extends NonmerchantGateway
      */
     public function validate(array $get, array $post): ?array
     {
+        if (!StaffPermissions::isPrimaryCompany()) {
+            $message = Translation::text('Paymos.!error.company_unsupported');
+            $this->emitHttpStatus(403);
+            $this->Input->setErrors(array(
+                'company' => array('unsupported' => $message),
+            ));
+            $this->lastWebhookResult = array(
+                'http_status' => 403,
+                'status' => 'company_unsupported',
+                'body' => 'Forbidden',
+                'duplicate' => false,
+                'transaction' => null,
+                'environment' => null,
+                'message' => $message,
+            );
+            return null;
+        }
+
         $config = $this->resolveConfig();
         if ($config === null) {
             $this->emitHttpStatus(500);
@@ -399,6 +473,35 @@ class Paymos extends NonmerchantGateway
      */
     public function success(array $get, array $post): array
     {
+        $sessionClientId = isset($_SESSION['blesta_client_id']) && is_scalar($_SESSION['blesta_client_id'])
+            ? trim((string) $_SESSION['blesta_client_id'])
+            : '';
+        $getClientId = isset($get['client_id']) && is_scalar($get['client_id'])
+            ? trim((string) $get['client_id'])
+            : '';
+        $fallbackClientId = $sessionClientId !== '' ? $sessionClientId : ($getClientId !== '' ? $getClientId : null);
+
+        $emptyFallback = array(
+            'client_id' => $fallbackClientId,
+            'amount' => null,
+            'currency' => $this->currency,
+            'invoices' => array(),
+            'status' => 'pending',
+            'reference_id' => null,
+            'transaction_id' => null,
+            'parent_transaction_id' => null,
+        );
+
+        if (!StaffPermissions::isPrimaryCompany()) {
+            return $emptyFallback;
+        }
+
+        // Prevent IDOR: when both logged-in session client and URL client_id are present, they must agree.
+        if ($sessionClientId !== '' && $getClientId !== '' && $sessionClientId !== $getClientId) {
+            return $emptyFallback;
+        }
+        $expectedClientId = $sessionClientId !== '' ? $sessionClientId : $getClientId;
+
         $externalOrderId = isset($get['external_order_id']) && is_scalar($get['external_order_id'])
             ? trim((string) $get['external_order_id'])
             : '';
@@ -419,18 +522,45 @@ class Paymos extends NonmerchantGateway
         }
 
         if (is_array($snapshot)) {
+            $activeEnv = Config::sanitizeMetaForStorage($this->meta)['mode'];
+            $snapClientId = isset($snapshot['client_id']) && is_scalar($snapshot['client_id'])
+                ? trim((string) $snapshot['client_id'])
+                : '';
+            $snapEnv = isset($snapshot['environment']) && is_scalar($snapshot['environment'])
+                ? strtolower(trim((string) $snapshot['environment']))
+                : '';
+
+            $clientAuthorized = ($snapClientId === '' && $expectedClientId === '')
+                || ($expectedClientId !== '' && $snapClientId !== '' && $snapClientId === $expectedClientId);
+            if (!$clientAuthorized || $snapEnv !== $activeEnv) {
+                return $emptyFallback;
+            }
+
             $meta = SnapshotStore::decodeMeta(isset($snapshot['payload_meta']) ? (string) $snapshot['payload_meta'] : null);
             $finalStatus = isset($snapshot['final_status']) && is_string($snapshot['final_status'])
                 ? strtolower(trim($snapshot['final_status']))
                 : '';
-            $isPaid = in_array($finalStatus, array('paid', 'paid_over'), true);
+            $currentStatus = isset($snapshot['status']) && is_string($snapshot['status'])
+                ? strtolower(trim($snapshot['status']))
+                : '';
+            $effectiveStatus = $finalStatus !== '' ? $finalStatus : $currentStatus;
+
+            if (in_array($finalStatus, array('paid', 'paid_over'), true)) {
+                $blestaStatus = 'approved';
+            } elseif (in_array($effectiveStatus, array('cancelled', 'expired'), true)) {
+                $blestaStatus = 'void';
+            } elseif (in_array($effectiveStatus, array('underpaid', 'failed', 'create_failed'), true)) {
+                $blestaStatus = 'declined';
+            } else {
+                $blestaStatus = 'pending';
+            }
 
             return array(
                 'client_id' => $snapshot['client_id'],
                 'amount' => (string) $snapshot['amount'],
                 'currency' => (string) $snapshot['currency'],
                 'invoices' => isset($meta['invoices']) && is_array($meta['invoices']) ? $meta['invoices'] : array(),
-                'status' => $isPaid ? 'approved' : 'pending',
+                'status' => $blestaStatus,
                 'reference_id' => (string) $snapshot['paymos_invoice_id'],
                 'transaction_id' => isset($snapshot['transaction_id']) && $snapshot['transaction_id'] !== null
                     ? (string) $snapshot['transaction_id']
@@ -439,16 +569,7 @@ class Paymos extends NonmerchantGateway
             );
         }
 
-        return array(
-            'client_id' => isset($get['client_id']) && is_scalar($get['client_id']) ? (string) $get['client_id'] : null,
-            'amount' => null,
-            'currency' => $this->currency,
-            'invoices' => array(),
-            'status' => 'pending',
-            'reference_id' => null,
-            'transaction_id' => null,
-            'parent_transaction_id' => null,
-        );
+        return $emptyFallback;
     }
 
     /**
@@ -464,6 +585,13 @@ class Paymos extends NonmerchantGateway
      */
     public function refund($reference_id, $transaction_id, $amount, $notes = null): ?array
     {
+        if (!StaffPermissions::isPrimaryCompany()) {
+            $this->Input->setErrors(array(
+                'company' => array('unsupported' => Translation::text('Paymos.!error.company_unsupported')),
+            ));
+            return null;
+        }
+
         $config = $this->resolveConfig();
         if ($config === null) {
             return null;
@@ -508,11 +636,70 @@ class Paymos extends NonmerchantGateway
         } catch (\Throwable $e) {
             $safeMessage = Config::sanitizeStatic($e->getMessage());
             $this->recordLog('config.invalid', array('error' => $safeMessage), 'error', null);
+            $locale = Translation::detectLocale();
+            $userMessage = $e instanceof \InvalidArgumentException
+                ? Translation::text('Paymos.!error.not_connected', $locale)
+                : Translation::text('Paymos.!error.checkout.failed', $locale);
             $this->Input->setErrors(array(
-                'config' => array('invalid' => $safeMessage),
+                'config' => array('invalid' => $userMessage),
             ));
             return null;
         }
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $invoiceAmounts
+     */
+    private function verifyInvoicesBelongToPrimaryCompany(array $invoiceAmounts): bool
+    {
+        if (count($invoiceAmounts) === 0 || !class_exists('Loader') || !method_exists('Loader', 'loadModels')) {
+            return true;
+        }
+
+        try {
+            Loader::loadModels($this, array('Invoices'));
+            if (!isset($this->Invoices) || !is_object($this->Invoices) || !method_exists($this->Invoices, 'get')) {
+                return true;
+            }
+            foreach ($invoiceAmounts as $entry) {
+                if (!is_array($entry) || !isset($entry['id']) || !is_numeric($entry['id'])) {
+                    continue;
+                }
+                $id = (int) $entry['id'];
+                if ($id <= 0) {
+                    continue;
+                }
+                $invoice = $this->Invoices->get($id);
+                if (is_object($invoice) && !StaffPermissions::invoiceBelongsToPrimaryCompany($invoice)) {
+                    return false;
+                }
+            }
+        } catch (\Throwable $e) {
+            return true;
+        }
+
+        return true;
+    }
+
+    private function isCompanionPluginInstalled(): bool
+    {
+        if (!class_exists('Loader') || !method_exists('Loader', 'loadModels')) {
+            return false;
+        }
+
+        try {
+            $host = new \stdClass();
+            \Loader::loadModels($host, array('PluginManager'));
+            if (isset($host->PluginManager) && method_exists($host->PluginManager, 'getByDir')) {
+                $plugins = $host->PluginManager->getByDir(StaffPermissions::PLUGIN_DIR);
+                return is_array($plugins) && count($plugins) > 0;
+            }
+        } catch (\Throwable $e) {
+            // If PluginManager fails, assume still installed so we do not destroy shared secrets.
+            return true;
+        }
+
+        return false;
     }
 
     private function createCredentialStore(): CredentialStore
@@ -842,8 +1029,18 @@ class Paymos extends NonmerchantGateway
         }
 
         foreach ($_SERVER as $key => $value) {
-            if (strncmp((string) $key, 'HTTP_', 5) === 0 && is_scalar($value)) {
-                $headers[$key] = (string) $value;
+            $keyStr = (string) $key;
+            if (!is_scalar($value)) {
+                continue;
+            }
+            if (strncmp($keyStr, 'HTTP_', 5) === 0) {
+                $headers[$keyStr] = (string) $value;
+            } elseif (preg_match('/^(?:REDIRECT_)+(HTTP_.+)$/', $keyStr, $match) === 1) {
+                $headers[$keyStr] = (string) $value;
+                $stripped = $match[1];
+                if (!isset($headers[$stripped]) || trim((string) $headers[$stripped]) === '') {
+                    $headers[$stripped] = (string) $value;
+                }
             }
         }
 

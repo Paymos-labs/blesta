@@ -132,21 +132,51 @@ final class CheckoutService
         array $invoiceAmounts = array(),
         array $options = array()
     ): array {
-        $normalizedAmount = AmountGuard::normalizeDecimal($amount);
-        if ($normalizedAmount === null || $normalizedAmount === '0' || $normalizedAmount[0] === '-') {
-            throw new \InvalidArgumentException('Invoice amount must be a positive decimal.');
-        }
-
         $normalizedCurrency = strtoupper(trim($currency));
         if (preg_match('/\A[A-Z]{3}\z/', $normalizedCurrency) !== 1) {
             throw new \InvalidArgumentException('Currency must be a 3-letter ISO 4217 code.');
         }
 
-        $invoices = $this->normalizeInvoices($invoiceAmounts);
+        $normalizedAmount = Config::formatAmountForCurrency($amount, $normalizedCurrency);
+        if ($normalizedAmount === null || $normalizedAmount === '0' || $normalizedAmount[0] === '-') {
+            throw new \InvalidArgumentException('Invoice amount must be a positive decimal.');
+        }
+
+        $invoices = $this->normalizeInvoices($invoiceAmounts, $normalizedCurrency);
         $platformRef = $this->buildPlatformRef($clientId, $invoices, $normalizedAmount, $normalizedCurrency);
         $primaryInvoiceId = count($invoices) === 1 && isset($invoices[0]['id']) ? (int) $invoices[0]['id'] : null;
         $safeClientId = $this->normalizeClientId($clientId);
 
+        return $this->snapshots->withCheckoutLock(
+            $platformRef,
+            function () use ($platformRef, $primaryInvoiceId, $safeClientId, $normalizedAmount, $normalizedCurrency, $invoices, $options): array {
+                return $this->createCheckoutLocked(
+                    $platformRef,
+                    $primaryInvoiceId,
+                    $safeClientId,
+                    $normalizedAmount,
+                    $normalizedCurrency,
+                    $invoices,
+                    $options
+                );
+            }
+        );
+    }
+
+    /**
+     * @param array<int, array{id: int, amount: string}> $invoices
+     * @param array<string, mixed> $options
+     * @return array<string, mixed>
+     */
+    private function createCheckoutLocked(
+        string $platformRef,
+        ?int $primaryInvoiceId,
+        string $safeClientId,
+        string $normalizedAmount,
+        string $normalizedCurrency,
+        array $invoices,
+        array $options
+    ): array {
         $existing = $this->snapshots->findLatestByPlatformRef($platformRef);
 
         if (is_array($existing) && self::isPendingIntent($existing)) {
@@ -225,7 +255,7 @@ final class CheckoutService
                 $payload['products'] = $products;
             }
 
-            // Persist STATUS_CREATING intent BEFORE sending POST /v1/invoices.
+            // Persist STATUS_CREATING intent via insert-only BEFORE sending POST /v1/invoices.
             $now = $this->now();
             $intent = array(
                 'external_order_id' => $externalOrderId,
@@ -248,7 +278,50 @@ final class CheckoutService
                 'created_at' => $now,
                 'updated_at' => $now,
             );
-            $this->snapshots->save($intent);
+
+            if (!$this->snapshots->insertIntent($intent)) {
+                // Another request already inserted this external_order_id: never overwrite it.
+                $conflictRow = $this->snapshots->findByExternalOrderId($externalOrderId);
+                if (is_array($conflictRow)) {
+                    if (self::isPendingIntent($conflictRow)) {
+                        $conflictRow = $this->recoverPendingIntent($conflictRow, $safeClientId, $invoices, $options);
+                    }
+                    if (!empty($conflictRow['paid_late_noted'])) {
+                        $this->blockPaidLate($conflictRow, 'Paymos invoice was paid late and requires manual review.');
+                    }
+                    if (self::isCompletedPayment($conflictRow) && $this->paymentAwaitsBlesta($conflictRow)) {
+                        return array(
+                            'payment_url' => (string) $conflictRow['payment_url'],
+                            'paymos_invoice_id' => (string) $conflictRow['paymos_invoice_id'],
+                            'external_order_id' => (string) $conflictRow['external_order_id'],
+                            'amount' => $normalizedAmount,
+                            'currency' => $normalizedCurrency,
+                            'reused' => true,
+                        );
+                    }
+                    $conflictNewAttempt = self::isFailedCreate($conflictRow) || self::isCompletedPayment($conflictRow);
+                    if (!$conflictNewAttempt
+                        && $this->snapshotMatches($conflictRow, $normalizedAmount, $normalizedCurrency)
+                        && $this->keepsExistingInvoice($conflictRow)) {
+                        return array(
+                            'payment_url' => (string) $conflictRow['payment_url'],
+                            'paymos_invoice_id' => (string) $conflictRow['paymos_invoice_id'],
+                            'external_order_id' => (string) $conflictRow['external_order_id'],
+                            'amount' => $normalizedAmount,
+                            'currency' => $normalizedCurrency,
+                            'reused' => true,
+                        );
+                    }
+                    if (!$conflictNewAttempt) {
+                        $this->closeBeforeReplacing($conflictRow);
+                    }
+                }
+                if ($try >= self::MAX_FRESH_ATTEMPTS) {
+                    throw new \RuntimeException('Paymos checkout attempt conflicted repeatedly.');
+                }
+                $renewAttempt++;
+                continue;
+            }
 
             try {
                 $response = $this->client($this->config->environment())->invoices()->create($payload);
@@ -458,6 +531,26 @@ final class CheckoutService
             ? (int) $response['expires_at']
             : null;
 
+        $externalOrderId = (string) $intent['external_order_id'];
+        $pendingInvoiceId = (string) $intent['paymos_invoice_id'];
+
+        $bound = $this->snapshots->bindCreatedInvoice(
+            $externalOrderId,
+            $pendingInvoiceId,
+            $paymosInvoiceId,
+            $paymentUrl,
+            $storedStatus,
+            $expiresAt
+        );
+
+        if (!$bound) {
+            $current = $this->snapshots->findByExternalOrderId($externalOrderId);
+            if (is_array($current) && trim((string) ($current['payment_url'] ?? '')) !== '') {
+                return $current;
+            }
+            throw new \RuntimeException('Paymos invoice snapshot could not be bound cleanly.');
+        }
+
         $row = $intent;
         $row['paymos_invoice_id'] = $paymosInvoiceId;
         $row['payment_url'] = $paymentUrl;
@@ -465,8 +558,6 @@ final class CheckoutService
         $row['final_status'] = null;
         $row['expires_at'] = $expiresAt;
         $row['updated_at'] = $this->now();
-
-        $this->snapshots->save($row);
 
         return $row;
     }
@@ -726,7 +817,7 @@ final class CheckoutService
             $rawUnit = array_key_exists('unit_amount', $item)
                 ? $item['unit_amount']
                 : (array_key_exists('amount', $item) ? $item['amount'] : null);
-            $unitAmount = AmountGuard::normalizeDecimal($rawUnit);
+            $unitAmount = Config::formatAmountForCurrency($rawUnit, $currency);
             // A free line (domain promo, 0.00 setup fee) is a valid product; only negative lines
             // (discounts, credits) cannot be expressed and fall back to amount-only.
             if ($unitAmount === null || $unitAmount[0] === '-') {
@@ -773,7 +864,7 @@ final class CheckoutService
      * @param array<int, array<string, mixed>> $invoiceAmounts
      * @return array<int, array{id: int, amount: string}>
      */
-    private function normalizeInvoices(array $invoiceAmounts): array
+    private function normalizeInvoices(array $invoiceAmounts, string $currency): array
     {
         $normalized = array();
         foreach ($invoiceAmounts as $entry) {
@@ -784,7 +875,7 @@ final class CheckoutService
             if ($id <= 0) {
                 continue;
             }
-            $amt = isset($entry['amount']) ? AmountGuard::normalizeDecimal($entry['amount']) : null;
+            $amt = isset($entry['amount']) ? Config::formatAmountForCurrency($entry['amount'], $currency) : null;
             $normalized[] = array(
                 'id' => $id,
                 'amount' => $amt !== null ? $amt : '0',

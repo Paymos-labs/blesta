@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PaymosBlesta;
 
 use Paymos\Client;
+use Paymos\Exception\ApiException;
 use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
@@ -14,6 +15,7 @@ use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\MultiEnvironmentWebhookVerifier;
 use Paymos\Webhook\WebhookEvent;
+use Paymos\Webhook\WebhookVerifier;
 
 final class CallbackProcessor
 {
@@ -106,9 +108,7 @@ final class CallbackProcessor
 
             $gatewayId = null;
             if (isset($host->GatewayManager) && method_exists($host->GatewayManager, 'getByClass')) {
-                $companyId = class_exists('Configure') && method_exists('Configure', 'get')
-                    ? (int) (\Configure::get('Blesta.company_id') ?: 1)
-                    : 1;
+                $companyId = StaffPermissions::companyId();
                 $gateways = $host->GatewayManager->getByClass('paymos', $companyId);
                 if (is_array($gateways) && isset($gateways[0]->id) && is_numeric($gateways[0]->id)) {
                     $gatewayId = (int) $gateways[0]->id;
@@ -207,6 +207,10 @@ final class CallbackProcessor
                 $outcome['message']
             );
         } catch (DuplicateEventException $e) {
+            $replayed = $this->tryReplayDuplicatePayment($rawBody, $signatureHeader, $now ?? $this->now());
+            if ($replayed !== null) {
+                return $replayed;
+            }
             $this->log('webhook.duplicate', array(), 'info');
             return $this->result(200, 'duplicate', 'OK', true, null, null, null);
         } catch (EventInProgressException $e) {
@@ -218,6 +222,16 @@ final class CallbackProcessor
             return $this->result(401, 'invalid_signature', 'Bad signature', false, null, null, $e->getMessage());
         } catch (TimestampSkewException $e) {
             return $this->result(401, 'timestamp_skew', 'Bad timestamp', false, null, null, $e->getMessage());
+        } catch (ApiException $e) {
+            $this->safeRelease($eventId);
+            $safe = $this->config->sanitize($e->getMessage());
+            $code = $e->statusCode();
+            if ($code === 429 || $code === 408 || $code >= 500) {
+                $this->log('webhook.upstream_unavailable', array('status' => $code, 'error' => $safe), 'warning');
+                return $this->result(503, 'upstream_unavailable', 'Service unavailable', false, null, null, $safe);
+            }
+            $this->log('webhook.upstream_error', array('status' => $code, 'error' => $safe), 'error');
+            return $this->result(502, 'upstream_error', 'Upstream error', false, null, null, $safe);
         } catch (\InvalidArgumentException $e) {
             $this->safeRelease($eventId);
             $safe = $this->config->sanitize($e->getMessage());
@@ -235,6 +249,14 @@ final class CallbackProcessor
                 $this->log('webhook.refund_unbound', array('error' => $safe), 'warning');
                 return $this->result(409, 'refund_unbound', 'No matching refund', false, null, null, $safe);
             }
+            if ($e->getCode() === 500) {
+                $this->log('webhook.storage_error', array('error' => $safe), 'error');
+                return $this->result(500, 'storage_error', 'Processing failed', false, null, null, $safe);
+            }
+            if ($e->getCode() === 503 || self::isTransportNetworkError($e)) {
+                $this->log('webhook.upstream_unavailable', array('error' => $safe), 'warning');
+                return $this->result(503, 'upstream_unavailable', 'Service unavailable', false, null, null, $safe);
+            }
             $this->log('webhook.rejected', array('error' => $safe), 'warning');
             return $this->result(400, 'rejected', 'Processing failed', false, null, null, $safe);
         } catch (\Throwable $e) {
@@ -243,6 +265,114 @@ final class CallbackProcessor
             $this->log('webhook.error', array('error' => $safe), 'error');
             return $this->result(500, 'error', 'Processing failed', false, null, null, $safe);
         }
+    }
+
+    /**
+     * Recover a paid/paid_over snapshot whose Blesta transaction was never recorded
+     * (e.g. Blesta failed after validate() returned). Called by cron Reconciler.
+     *
+     * @param array<string, mixed> $snapshot
+     * @return bool true when paymentApplier recorded the missing transaction
+     */
+    public function confirmPaidSnapshot(array $snapshot): bool
+    {
+        if ($this->paymentApplier === null || $this->transactionLookup === null) {
+            return false;
+        }
+
+        $paymosInvoiceId = trim((string) ($snapshot['paymos_invoice_id'] ?? ''));
+        $externalOrderId = trim((string) ($snapshot['external_order_id'] ?? ''));
+        if ($paymosInvoiceId === '' || $externalOrderId === '' || strncmp($paymosInvoiceId, 'pending:', 8) === 0) {
+            return false;
+        }
+
+        return (bool) $this->snapshots->withPaymentLock(
+            $paymosInvoiceId,
+            function () use ($externalOrderId): bool {
+                $fresh = $this->snapshots->findByExternalOrderId($externalOrderId);
+                if (!is_array($fresh)) {
+                    return false;
+                }
+
+                $recorded = strtolower(trim((string) ($fresh['final_status'] ?? $fresh['status'] ?? '')));
+                $transactionId = trim((string) ($fresh['transaction_id'] ?? ''));
+                $meta = SnapshotStore::decodeMeta(isset($fresh['payload_meta']) ? (string) $fresh['payload_meta'] : null);
+                if (!in_array($recorded, array('paid', 'paid_over'), true)
+                    || $transactionId === ''
+                    || !empty($meta['blesta_transaction_confirmed'])
+                    || !empty($meta['manual_review'])) {
+                    return false;
+                }
+
+                $known = call_user_func($this->transactionLookup, $transactionId);
+                if ($known === true) {
+                    $this->snapshots->updateMetaFlag($externalOrderId, 'blesta_transaction_confirmed', true);
+                    return false;
+                }
+                if ($known !== false) {
+                    return false;
+                }
+
+                $syntheticEvent = new WebhookEvent(array(
+                    'event_id' => 'confirm_' . (string) $fresh['paymos_invoice_id'],
+                    'event_type' => $recorded === 'paid_over' ? 'invoice.paid_over' : 'invoice.paid',
+                    'version' => 1,
+                    'occurred_at' => $this->now(),
+                    'data' => array(
+                        'invoice_id' => (string) $fresh['paymos_invoice_id'],
+                        'project_id' => (string) $fresh['project_id'],
+                        'status' => $recorded,
+                        'order' => array(
+                            'external_id' => $externalOrderId,
+                            'amount' => (string) $fresh['amount'],
+                            'currency' => (string) $fresh['currency'],
+                        ),
+                    ),
+                ));
+
+                $billingState = $this->resolveBillingState($fresh);
+                if (!empty($billingState['company_mismatch'])) {
+                    $this->flagManualReview($fresh, 'company_mismatch', 'Paymos.note.manual_review.deleted_or_voided', $syntheticEvent);
+                    return false;
+                }
+                if (!empty($billingState['deleted']) || !empty($billingState['voided'])) {
+                    $reason = !empty($billingState['deleted']) ? 'blesta_invoice_deleted' : 'blesta_invoice_voided';
+                    $this->flagManualReview($fresh, $reason, 'Paymos.note.manual_review.deleted_or_voided', $syntheticEvent);
+                    return false;
+                }
+                if (!empty($billingState['paid'])) {
+                    $this->flagManualReview($fresh, 'blesta_invoice_already_paid', 'Paymos.note.manual_review.already_paid', $syntheticEvent);
+                    return false;
+                }
+
+                $currentAmount = isset($billingState['amount']) && is_scalar($billingState['amount']) && trim((string) $billingState['amount']) !== ''
+                    ? (string) $billingState['amount']
+                    : (string) $fresh['amount'];
+                $currentCurrency = isset($billingState['currency']) && is_scalar($billingState['currency']) && trim((string) $billingState['currency']) !== ''
+                    ? strtoupper(trim((string) $billingState['currency']))
+                    : strtoupper(trim((string) $fresh['currency']));
+                $expectedTotal = isset($meta['invoice_total']) && is_string($meta['invoice_total']) && $meta['invoice_total'] !== ''
+                    ? $meta['invoice_total']
+                    : (string) $fresh['amount'];
+
+                if (strtoupper(trim((string) $fresh['currency'])) !== $currentCurrency
+                    || (!AmountGuard::amountsEqual($expectedTotal, $currentAmount)
+                        && !AmountGuard::amountsEqual((string) $fresh['amount'], $currentAmount))) {
+                    $this->flagManualReview($fresh, 'amount_or_currency_mismatch', 'Paymos.note.manual_review.amount_mismatch', $syntheticEvent);
+                    return false;
+                }
+
+                $transaction = $this->buildTransaction($fresh, $transactionId);
+                call_user_func($this->paymentApplier, $transaction, $fresh, $syntheticEvent);
+                $this->snapshots->updateMetaFlag($externalOrderId, 'blesta_transaction_confirmed', true);
+                $this->log('reconcile.unconfirmed_paid_applied', array(
+                    'invoice_id' => (string) $fresh['paymos_invoice_id'],
+                    'transaction_id' => $transactionId,
+                ), 'info');
+
+                return true;
+            }
+        );
     }
 
     /**
@@ -314,7 +444,7 @@ final class CallbackProcessor
     ): array {
         if (CheckoutService::isPendingIntent($snapshot)
             || strncmp((string) ($snapshot['paymos_invoice_id'] ?? ''), 'pending:', 8) === 0) {
-            throw new \RuntimeException('Paymos invoice snapshot is still pending creation bind.');
+            throw new EventInProgressException('Paymos invoice snapshot is still pending creation bind.');
         }
 
         // The webhook and the cron reconciler share one lock per Paymos invoice and re-read the
@@ -406,10 +536,45 @@ final class CallbackProcessor
         }
 
         $billingState = $this->resolveBillingState($snapshot);
-        if ($fromCron && !empty($billingState['deleted'])) {
-            $this->snapshots->updateStatus((string) $snapshot['paymos_invoice_id'], SnapshotStore::STATUS_BLESTA_INVOICE_MISSING);
-            $this->log('reconcile.blesta_invoice_missing', array('invoice_id' => $event->invoiceId()), 'warning');
-            return array('status' => 'blesta_invoice_missing', 'applied' => false, 'transaction' => null, 'message' => null);
+        if (!empty($billingState['company_mismatch'])) {
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                $txSource = is_array($verifiedInvoice) ? $verifiedInvoice : ($event->toArray()['data'] ?? array());
+                $txHash = $this->extractTxHash(is_array($txSource) ? $txSource : array());
+                $transactionId = $txHash !== '' ? $txHash : $event->invoiceId();
+                $finalStatus = $event->status() !== '' ? $event->status() : 'paid';
+                $this->snapshots->updateStatus((string) $snapshot['paymos_invoice_id'], $finalStatus, $transactionId);
+                $this->flagManualReview($snapshot, 'company_mismatch', 'Paymos.note.manual_review.deleted_or_voided', $event);
+                $this->log('webhook.manual_review_company_mismatch', array('invoice_id' => $event->invoiceId()), 'warning');
+                return array('status' => 'manual_review', 'applied' => false, 'transaction' => null, 'message' => null);
+            }
+            throw new \RuntimeException('paymos_company_unsupported');
+        }
+
+        if (!empty($billingState['deleted']) || !empty($billingState['voided'])) {
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                $txSource = is_array($verifiedInvoice) ? $verifiedInvoice : ($event->toArray()['data'] ?? array());
+                $txHash = $this->extractTxHash(is_array($txSource) ? $txSource : array());
+                $transactionId = $txHash !== '' ? $txHash : $event->invoiceId();
+                $finalStatus = $event->status() !== '' ? $event->status() : 'paid';
+                $this->snapshots->updateStatus((string) $snapshot['paymos_invoice_id'], $finalStatus, $transactionId);
+                $reason = !empty($billingState['deleted']) ? 'blesta_invoice_deleted' : 'blesta_invoice_voided';
+                $this->flagManualReview($snapshot, $reason, 'Paymos.note.manual_review.deleted_or_voided', $event);
+                $this->log('webhook.manual_review_invoice_unavailable', array(
+                    'invoice_id' => $event->invoiceId(),
+                    'reason' => $reason,
+                ), 'warning');
+                return array('status' => 'manual_review', 'applied' => false, 'transaction' => null, 'message' => null);
+            }
+
+            if (!empty($billingState['deleted'])) {
+                $this->snapshots->updateStatus((string) $snapshot['paymos_invoice_id'], SnapshotStore::STATUS_BLESTA_INVOICE_MISSING);
+                $this->log('reconcile.blesta_invoice_missing', array('invoice_id' => $event->invoiceId()), 'warning');
+                return array('status' => 'blesta_invoice_missing', 'applied' => false, 'transaction' => null, 'message' => null);
+            }
+
+            $nextStatus = $event->status() !== '' ? $event->status() : $action;
+            $this->snapshots->updateStatus((string) $snapshot['paymos_invoice_id'], $nextStatus);
+            return array('status' => $nextStatus, 'applied' => false, 'transaction' => null, 'message' => null);
         }
 
         // Roll-back / double-payment guard: once Blesta invoice is Paid, ignore complete-or-downgrade events.
@@ -555,6 +720,7 @@ final class CallbackProcessor
             || strtolower(trim($event->status())) !== $recorded
             || $transactionId === ''
             || !empty($meta['blesta_transaction_confirmed'])
+            || !empty($meta['manual_review'])
             || $this->transactionLookup === null) {
             return null;
         }
@@ -651,14 +817,20 @@ final class CallbackProcessor
      */
     private function verifyAgainstApi(WebhookEvent $event, array $snapshot, string $environment): array
     {
-        $verification = (new InvoiceReverseVerifier($this->client($environment)))->verify($event, array(
-            'invoice_id' => (string) $snapshot['paymos_invoice_id'],
-            'project_id' => (string) $snapshot['project_id'],
-            'external_order_id' => (string) $snapshot['external_order_id'],
-            'amount' => (string) $snapshot['amount'],
-            'currency' => (string) $snapshot['currency'],
-            'environment' => $environment,
-        ));
+        try {
+            $verification = (new InvoiceReverseVerifier($this->client($environment)))->verify($event, array(
+                'invoice_id' => (string) $snapshot['paymos_invoice_id'],
+                'project_id' => (string) $snapshot['project_id'],
+                'external_order_id' => (string) $snapshot['external_order_id'],
+                'amount' => (string) $snapshot['amount'],
+                'currency' => (string) $snapshot['currency'],
+                'environment' => $environment,
+            ));
+        } catch (ApiException $e) {
+            throw $e;
+        } catch (\RuntimeException $e) {
+            throw new \RuntimeException($e->getMessage(), 503, $e);
+        }
 
         if (!$verification->isVerified()) {
             $this->snapshots->updateMetaFlag((string) $snapshot['external_order_id'], 'manual_review', true);
@@ -784,12 +956,130 @@ final class CallbackProcessor
     {
         foreach ($headers as $name => $value) {
             $normalized = strtolower(str_replace('_', '-', (string) $name));
-            if ($normalized === 'x-webhook-signature' || $normalized === 'http-x-webhook-signature') {
-                return is_scalar($value) ? trim((string) $value) : '';
+            $normalized = (string) preg_replace('/^(?:redirect-)+/', '', $normalized);
+            if (($normalized === 'x-webhook-signature' || $normalized === 'http-x-webhook-signature') && is_scalar($value)) {
+                $trimmed = trim((string) $value);
+                if ($trimmed !== '') {
+                    return $trimmed;
+                }
             }
         }
 
         return '';
+    }
+
+    /**
+     * When a committed payment webhook is redelivered with the SAME event_id after Blesta
+     * failed to record the transaction, replay the verified payment once Blesta is confirmed
+     * not to hold it.
+     *
+     * @return array{http_status: int, status: string, body: string, duplicate: bool, transaction: ?array<string, mixed>, environment: ?string, message: ?string}|null
+     */
+    private function tryReplayDuplicatePayment(string $rawBody, string $signatureHeader, int $now): ?array
+    {
+        if ($this->transactionLookup === null) {
+            return null;
+        }
+
+        $matches = array();
+        foreach ($this->config->webhookSecrets() as $env => $secret) {
+            if (!is_string($secret) || trim($secret) === '') {
+                continue;
+            }
+            try {
+                $decoded = (new WebhookVerifier($secret))->decodeVerifiedPayload($signatureHeader, $rawBody, $now);
+                $matches[] = array('env' => (string) $env, 'event' => new WebhookEvent($decoded));
+            } catch (\Throwable $e) {
+                continue;
+            }
+        }
+
+        if (count($matches) !== 1) {
+            return null;
+        }
+
+        $environment = $matches[0]['env'];
+        /** @var WebhookEvent $event */
+        $event = $matches[0]['event'];
+        if (!$event->isInvoiceEvent()) {
+            return null;
+        }
+
+        $action = StatusMapper::invoiceAction($event->type(), $event->status());
+        if ($action !== StatusMapper::ACTION_PAYMENT_COMPLETE) {
+            return null;
+        }
+
+        try {
+            $this->assertPayloadEnvironment($event, $environment);
+
+            $snapshot = null;
+            if ($event->externalOrderId() !== '') {
+                $snapshot = $this->snapshots->findByExternalOrderId($event->externalOrderId());
+            }
+            if ($snapshot === null && $event->invoiceId() !== '') {
+                $snapshot = $this->snapshots->findByInvoiceId($event->invoiceId());
+            }
+            if (!is_array($snapshot) || CheckoutService::isPendingIntent($snapshot)
+                || strncmp((string) ($snapshot['paymos_invoice_id'] ?? ''), 'pending:', 8) === 0) {
+                return null;
+            }
+
+            $replay = $this->snapshots->withPaymentLock(
+                (string) $snapshot['paymos_invoice_id'],
+                function () use ($event, $environment, $snapshot, $action): ?array {
+                    $fresh = $this->snapshots->findByExternalOrderId((string) $snapshot['external_order_id']);
+                    if (!is_array($fresh)) {
+                        return null;
+                    }
+                    $this->assertSnapshotMatchesEvent($fresh, $event, $environment);
+                    $tx = $this->replayRecordedPayment($event, $fresh, $environment, $action, true);
+                    if ($tx === null) {
+                        return null;
+                    }
+                    $recordedStatus = (string) ($fresh['final_status'] ?? $fresh['status'] ?? 'paid');
+                    return array('status' => $recordedStatus, 'transaction' => $tx);
+                }
+            );
+
+            if ($replay === null) {
+                return null;
+            }
+
+            $this->log('webhook.payment_replayed', array(
+                'invoice_id' => $event->invoiceId(),
+                'transaction_id' => $replay['transaction']['transaction_id'],
+            ), 'info');
+
+            return $this->result(200, $replay['status'], 'OK', true, $replay['transaction'], $environment, null);
+        } catch (EventInProgressException $e) {
+            return $this->result(409, 'in_progress', 'In progress', false, null, $environment, $e->getMessage());
+        } catch (ApiException $e) {
+            $safe = $this->config->sanitize($e->getMessage());
+            $code = $e->statusCode();
+            if ($code === 429 || $code === 408 || $code >= 500) {
+                $this->log('webhook.upstream_unavailable', array('status' => $code, 'error' => $safe), 'warning');
+                return $this->result(503, 'upstream_unavailable', 'Service unavailable', false, null, $environment, $safe);
+            }
+            return null;
+        } catch (\RuntimeException $e) {
+            if ($e->getCode() === 503 || self::isTransportNetworkError($e)) {
+                $safe = $this->config->sanitize($e->getMessage());
+                $this->log('webhook.upstream_unavailable', array('error' => $safe), 'warning');
+                return $this->result(503, 'upstream_unavailable', 'Service unavailable', false, null, $environment, $safe);
+            }
+            return null;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    private static function isTransportNetworkError(\RuntimeException $e): bool
+    {
+        $msg = $e->getMessage();
+        return strncmp($msg, 'Paymos HTTP error:', 18) === 0
+            || stripos($msg, 'Unable to initialize cURL') !== false
+            || stripos($msg, 'requires ext-curl') !== false;
     }
 
     private static function eventTypeForStatus(string $status): string
@@ -822,7 +1112,7 @@ final class CallbackProcessor
     private function commitOrThrow(string $eventId): void
     {
         if (!$this->eventStore->commit($eventId)) {
-            throw new \RuntimeException('Failed to commit webhook event deduplication receipt.');
+            throw new \RuntimeException('Failed to commit webhook event deduplication receipt.', 500);
         }
     }
 

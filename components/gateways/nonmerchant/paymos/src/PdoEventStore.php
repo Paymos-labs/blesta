@@ -60,7 +60,7 @@ final class PdoEventStore implements CommitAwareEventStoreInterface
                 . 'expires_at BIGINT NOT NULL, '
                 . 'created_at BIGINT NOT NULL, '
                 . 'INDEX idx_paymos_webhook_events_expires (expires_at)'
-                . ')'
+                . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
             );
         } else {
             $this->db->execute(
