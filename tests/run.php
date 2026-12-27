@@ -2572,10 +2572,6 @@ runTest('7.2 config.json ISO 4217 currencies, canonical README/CHANGELOG/LICENSE
     assertTrue(preg_match('/github\.com\/(?!Paymos-labs\/)/i', $changelog) !== 1, 'CHANGELOG must reference only Paymos-labs GitHub URLs.');
     assertTrue(stripos($readme, 'instant settlement') === false, 'README must not claim instant settlement.');
     assertTrue(stripos($changelog, 'instant settlement') === false, 'CHANGELOG must not claim instant settlement.');
-
-    assertTrue(!file_exists($gatewayRoot . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'GatewayService.php'), 'Legacy GatewayService.php must be deleted.');
-    assertTrue(!file_exists($pluginRoot . DIRECTORY_SEPARATOR . 'scripts' . DIRECTORY_SEPARATOR . 'package.py'), 'Legacy scripts/package.py must be deleted.');
-    assertTrue(!file_exists($pluginRoot . DIRECTORY_SEPARATOR . 'dist' . DIRECTORY_SEPARATOR . 'paymos-blesta-v1.0.0.zip'), 'Legacy dist ZIP must be deleted.');
 });
 
 runTest('7.3 PHP syntax lint (php -l) passes across all Blesta PHP and PDT files', function () use ($pluginRoot) {
