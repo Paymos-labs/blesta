@@ -6,6 +6,7 @@ namespace PaymosBlesta;
 
 use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReconciler;
 use Paymos\Plugin\StatusMapper;
 
@@ -156,6 +157,14 @@ final class Reconciler
         if ($invoiceId === '' || strncmp($invoiceId, 'pending:', 8) === 0 || !$this->config->hasEnvironment($environment)) {
             return;
         }
+        if (!EnvironmentGuard::isSettlementAllowed($environment, $this->config->environment())) {
+            $this->log('reconcile.environment_mismatch_skipped', array(
+                'paymos_invoice_id' => $invoiceId,
+                'attempt_environment' => $environment,
+                'active_environment' => $this->config->environment(),
+            ), 'warning');
+            return;
+        }
 
         try {
             $sdkReconciler = new InvoiceReconciler($this->client($environment));
@@ -209,11 +218,10 @@ final class Reconciler
         $amount = self::field($invoice, array('order', 'amount'));
         $currency = strtoupper(self::field($invoice, array('order', 'currency')));
 
-        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test'])) {
+        if (!EnvironmentGuard::isSettlementAllowed($row['environment'] ?? null, $this->config->environment())) {
             return false;
         }
-        $expectedIsTest = strtolower(trim((string) ($row['environment'] ?? ''))) === 'sandbox';
-        if ($invoice['is_test'] !== $expectedIsTest) {
+        if (!EnvironmentGuard::matchesIsTest($invoice['is_test'] ?? null, $row['environment'] ?? null)) {
             return false;
         }
 

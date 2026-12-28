@@ -1347,7 +1347,7 @@ runTest('4.1 Webhook verifies Sandbox & Live with dual-v1=, rejects forged/stale
     $transport = new MockTransport(array(
         jsonResponse(200, $invoicePayload),
     ));
-    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore); // Even while mode=sandbox, live webhook works!
+    $config = Config::fromStore(array('mode' => 'live'), $credStore);
     $processor = new CallbackProcessor(
         $config,
         $snapshots,
@@ -6158,6 +6158,212 @@ runTest('11.22 Bugs #24, #25, #26, #28: AJAX headers/error handling, scrubbed re
     assertSame(array(), Config::validateMeta(array('mode' => 'sandbox', 'button_text' => $cjk40)), '40 CJK chars (120 bytes) must be valid.');
     $tooLong = Config::validateMeta(array('mode' => 'sandbox', 'button_text' => $cyrillic101));
     assertTrue(isset($tooLong['button_text']), '101 Cyrillic chars must fail length validation.');
+});
+
+runTest('11.23 Environment isolation: sandbox-in-live, live-in-sandbox, strict boolean is_test, reconciler, confirmPaidSnapshot, and duplicate replay', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1765500000;
+    $clock = static function () use (&$now): int { return $now; };
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $snapshots = new SnapshotStore($db, $clock);
+    $eventStore = new PdoEventStore($db, $clock);
+
+    // 1. Sandbox invoice created while gateway was in sandbox, then merchant switches to LIVE.
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1201_r0',
+        'paymos_invoice_id' => 'inv_sbx_1201',
+        'platform_ref' => 'inv_1201',
+        'blesta_invoice_id' => 1201,
+        'client_id' => '91',
+        'payload_meta' => json_encode(array('invoices' => array(array('id' => 1201, 'amount' => '100')))),
+        'amount' => '100',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_blesta_001',
+        'status' => 'awaiting_payment',
+        'created_at' => $now - 120,
+    ));
+
+    $liveConfig = Config::fromStore(array('mode' => 'live'), $credStore);
+    $appliedByCron = array();
+    $notes = array();
+    $noteWriter = function (array $snap, string $title, string $body) use (&$notes): bool {
+        $notes[] = array('external_order_id' => $snap['external_order_id'], 'title' => $title, 'body' => $body);
+        return true;
+    };
+    $failTransport = new SpyTransport(static function (array $req): HttpResponse {
+        throw new \RuntimeException('Unexpected HTTP request for mismatched environment: ' . $req['url']);
+    });
+
+    $liveProc = new CallbackProcessor(
+        $liveConfig,
+        $snapshots,
+        $eventStore,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $failTransport),
+        static fn (): array => array('paid' => false, 'amount' => '100', 'currency' => 'USD'),
+        null,
+        function (array $tx) use (&$appliedByCron): void {
+            $appliedByCron[] = $tx;
+        },
+        $clock,
+        null,
+        $noteWriter,
+        static fn (string $txId): ?bool => false
+    );
+
+    // Non-terminal sandbox webhook while live -> HTTP 200 environment_mismatch, no mutation
+    $confirmingSbx = sandboxInvoice('inv_sbx_1201', 'blesta_inv_1201_r0', 'confirming', '100');
+    $bodyConf = invoiceWebhook('evt_sbx_in_live_conf', 'invoice.confirming', $confirmingSbx, $now);
+    $resConf = $liveProc->handle($bodyConf, signWebhook($bodyConf, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(200, $resConf['http_status']);
+    assertSame('environment_mismatch', $resConf['status']);
+    assertSame(null, $resConf['transaction']);
+    assertSame('awaiting_payment', $snapshots->findByExternalOrderId('blesta_inv_1201_r0')['status'], 'Non-terminal cross-env event must not mutate snapshot status.');
+    assertSame(0, count($notes), 'Non-terminal cross-env event must not write manual-review note.');
+
+    // Paid sandbox webhook while live -> HTTP 200 environment_mismatch, NO approved transaction, manual_review + idempotent note
+    $paidSbx = sandboxInvoice('inv_sbx_1201', 'blesta_inv_1201_r0', 'paid', '100', array('payment' => array('tx_hash' => '0xsbx_in_live')));
+    $bodyPaidSbx = invoiceWebhook('evt_sbx_in_live_paid', 'invoice.paid', $paidSbx, $now);
+    $resPaidSbx = $liveProc->handle($bodyPaidSbx, signWebhook($bodyPaidSbx, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(200, $resPaidSbx['http_status']);
+    assertSame('environment_mismatch', $resPaidSbx['status']);
+    assertSame(null, $resPaidSbx['transaction'], 'Sandbox paid webhook in live mode must NEVER return approved transaction.');
+    assertSame(true, $eventStore->isCommitted('evt_sbx_in_live_paid'), 'Mismatch must commit dedup to avoid retry storm.');
+    $row1201 = $snapshots->findByExternalOrderId('blesta_inv_1201_r0');
+    assertSame('awaiting_payment', $row1201['status'], 'Sandbox invoice must not be marked paid in live mode.');
+    assertSame(null, $row1201['final_status']);
+    $meta1201 = SnapshotStore::decodeMeta($row1201['payload_meta']);
+    assertSame(true, $meta1201['manual_review'] ?? null);
+    assertSame('environment_mismatch', $meta1201['manual_review_reason'] ?? null);
+    assertSame(1, count($notes), 'Paid cross-env mismatch must write one native manual-review note.');
+    assertTrue(strpos($notes[0]['body'], 'inv_sbx_1201') !== false && strpos($notes[0]['body'], 'sandbox') !== false && strpos($notes[0]['body'], 'live') !== false);
+
+    // Repeat with another event_id (e.g. paid_over) must NOT duplicate the native note
+    $paidOverSbx = sandboxInvoice('inv_sbx_1201', 'blesta_inv_1201_r0', 'paid_over', '100');
+    $bodyPaidOverSbx = invoiceWebhook('evt_sbx_in_live_paid_over', 'invoice.paid_over', $paidOverSbx, $now);
+    $resPaidOverSbx = $liveProc->handle($bodyPaidOverSbx, signWebhook($bodyPaidOverSbx, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(200, $resPaidOverSbx['http_status']);
+    assertSame('environment_mismatch', $resPaidOverSbx['status']);
+    assertSame(null, $resPaidOverSbx['transaction']);
+    assertSame(1, count($notes), 'Native environment_mismatch note must stay idempotent.');
+
+    // Reconciler in live mode MUST skip sandbox open row and never settle
+    $reconcilerLive = new Reconciler(
+        $liveConfig,
+        $credStore,
+        $snapshots,
+        $liveProc,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $failTransport),
+        $clock
+    );
+    $recLive = $reconcilerLive->run($now, true);
+    assertSame(0, $recLive['applied'], 'Reconciler in live mode must not settle sandbox row.');
+    assertSame(0, count($appliedByCron), 'paymentApplier must never be called for sandbox row in live mode.');
+    assertSame(0, count($failTransport->requests), 'Reconciler must skip inactive-env rows without calling API.');
+
+    // 2. Paid-unconfirmed sandbox snapshot + duplicate replay AFTER switching to live -> blocked in both confirmPaidSnapshot and tryReplayDuplicatePayment!
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1202_r0',
+        'paymos_invoice_id' => 'inv_sbx_unconfirmed_1202',
+        'platform_ref' => 'inv_1202',
+        'blesta_invoice_id' => 1202,
+        'client_id' => '92',
+        'payload_meta' => json_encode(array('invoices' => array(array('id' => 1202, 'amount' => '50')))),
+        'amount' => '50',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_blesta_001',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'transaction_id' => '0xsbx_unconf_1202',
+        'created_at' => $now - 100,
+    ));
+    assertSame(false, $liveProc->confirmPaidSnapshot($snapshots->findByExternalOrderId('blesta_inv_1202_r0')), 'confirmPaidSnapshot must refuse sandbox snapshot when active mode is live.');
+    assertSame(0, count($appliedByCron), 'confirmPaidSnapshot must not invoke paymentApplier across environments.');
+
+    $eventStore->remember('evt_dup_sbx_1202', 604800);
+    $eventStore->commit('evt_dup_sbx_1202');
+    $dupSbxPayload = sandboxInvoice('inv_sbx_unconfirmed_1202', 'blesta_inv_1202_r0', 'paid', '50', array('payment' => array('tx_hash' => '0xsbx_unconf_1202')));
+    $dupBody = invoiceWebhook('evt_dup_sbx_1202', 'invoice.paid', $dupSbxPayload, $now);
+    $dupRes = $liveProc->handle($dupBody, signWebhook($dupBody, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(200, $dupRes['http_status']);
+    assertSame(true, $dupRes['duplicate']);
+    assertSame(null, $dupRes['transaction'], 'Duplicate replay must refuse sandbox transaction when active mode is live.');
+
+    // 3. Live invoice paid while gateway temporarily switched to SANDBOX -> held for manual review, never auto-completed or failed
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1203_r0',
+        'paymos_invoice_id' => 'inv_live_1203',
+        'platform_ref' => 'inv_1203',
+        'blesta_invoice_id' => 1203,
+        'client_id' => '93',
+        'payload_meta' => json_encode(array('invoices' => array(array('id' => 1203, 'amount' => '75')))),
+        'amount' => '75',
+        'currency' => 'USD',
+        'environment' => 'live',
+        'project_id' => 'prj_live_blesta_001',
+        'status' => 'awaiting_payment',
+        'created_at' => $now - 90,
+    ));
+    $sandboxConfig = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+    $sandboxProc = new CallbackProcessor(
+        $sandboxConfig,
+        $snapshots,
+        $eventStore,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $failTransport),
+        static fn (): array => array('paid' => false, 'amount' => '75', 'currency' => 'USD'),
+        null,
+        function (array $tx) use (&$appliedByCron): void {
+            $appliedByCron[] = $tx;
+        },
+        $clock,
+        null,
+        $noteWriter,
+        static fn (string $txId): ?bool => false
+    );
+    $paidLive = array(
+        'invoice_id' => 'inv_live_1203',
+        'project_id' => 'prj_live_blesta_001',
+        'status' => 'paid',
+        'is_test' => false,
+        'order' => array('external_id' => 'blesta_inv_1203_r0', 'amount' => '75', 'currency' => 'USD'),
+        'payment' => array('tx_hash' => '0xlive_in_sbx_1203'),
+    );
+    $bodyPaidLive = invoiceWebhook('evt_live_in_sbx_1203', 'invoice.paid', $paidLive, $now);
+    $resPaidLive = $sandboxProc->handle($bodyPaidLive, signWebhook($bodyPaidLive, 'whsec_live_blesta_secret_001', $now), $now);
+    assertSame(200, $resPaidLive['http_status']);
+    assertSame('environment_mismatch', $resPaidLive['status']);
+    assertSame(null, $resPaidLive['transaction'], 'Live paid webhook while in sandbox mode must be held, not auto-completed.');
+    $row1203 = $snapshots->findByExternalOrderId('blesta_inv_1203_r0');
+    assertSame('awaiting_payment', $row1203['status'], 'Live snapshot must NOT be overwritten to failed/cancelled.');
+    $meta1203 = SnapshotStore::decodeMeta($row1203['payload_meta']);
+    assertSame(true, $meta1203['manual_review'] ?? null);
+    assertSame('environment_mismatch', $meta1203['manual_review_reason'] ?? null);
+
+    // 4. Strict boolean is_test: null, omitted, and string values MUST fail closed (HTTP 400, no transaction)
+    $nullCases = array(
+        'null' => array('is_test' => null),
+        'omitted' => array(),
+        'string_false' => array('is_test' => 'false'),
+        'int_zero' => array('is_test' => 0),
+    );
+    foreach ($nullCases as $label => $override) {
+        $badPayload = array(
+            'invoice_id' => 'inv_live_1203',
+            'project_id' => 'prj_live_blesta_001',
+            'status' => 'paid',
+            'order' => array('external_id' => 'blesta_inv_1203_r0', 'amount' => '75', 'currency' => 'USD'),
+        );
+        if (array_key_exists('is_test', $override)) {
+            $badPayload['is_test'] = $override['is_test'];
+        }
+        $badBody = invoiceWebhook('evt_bad_istest_' . $label, 'invoice.paid', $badPayload, $now);
+        $badRes = $liveProc->handle($badBody, signWebhook($badBody, 'whsec_live_blesta_secret_001', $now), $now);
+        assertSame(400, $badRes['http_status'], 'Strict boolean is_test must reject ' . $label);
+        assertSame(null, $badRes['transaction'], 'Rejected is_test=' . $label . ' must not return transaction.');
+        assertSame(false, $eventStore->isCommitted('evt_bad_istest_' . $label), 'Rejected is_test=' . $label . ' must release dedup.');
+    }
 });
 
 echo "\nBlesta test summary: {$passed} passed, {$failed} failed.\n";
