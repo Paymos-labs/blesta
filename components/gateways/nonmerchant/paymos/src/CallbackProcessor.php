@@ -249,10 +249,6 @@ final class CallbackProcessor
         } catch (\RuntimeException $e) {
             $this->safeRelease($eventId);
             $safe = $this->config->sanitize($e->getMessage());
-            if ($e->getMessage() === 'refund_unbound_review') {
-                $this->log('webhook.refund_unbound', array('error' => $safe), 'warning');
-                return $this->result(409, 'refund_unbound', 'No matching refund', false, null, null, $safe);
-            }
             if ($e->getCode() === 500) {
                 $this->log('webhook.storage_error', array('error' => $safe), 'error');
                 return $this->result(500, 'storage_error', 'Processing failed', false, null, null, $safe);

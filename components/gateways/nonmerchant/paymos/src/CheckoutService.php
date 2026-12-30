@@ -183,7 +183,7 @@ final class CheckoutService
             $existing = $this->recoverPendingIntent($existing, $safeClientId, $invoices, $options);
         }
 
-        if (is_array($existing) && !empty($existing['paid_late_noted'])) {
+        if (is_array($existing) && $this->matchesActiveEnvironment($existing) && !empty($existing['paid_late_noted'])) {
             $this->blockPaidLate($existing, 'Paymos invoice was paid late and requires manual review.');
         }
 
@@ -221,7 +221,7 @@ final class CheckoutService
             );
         }
 
-        if (is_array($existing) && !$startsNewAttempt) {
+        if (is_array($existing) && !$startsNewAttempt && $this->matchesActiveEnvironment($existing)) {
             $this->closeBeforeReplacing($existing);
         }
 
@@ -286,7 +286,7 @@ final class CheckoutService
                     if (self::isPendingIntent($conflictRow)) {
                         $conflictRow = $this->recoverPendingIntent($conflictRow, $safeClientId, $invoices, $options);
                     }
-                    if (!empty($conflictRow['paid_late_noted'])) {
+                    if ($this->matchesActiveEnvironment($conflictRow) && !empty($conflictRow['paid_late_noted'])) {
                         $this->blockPaidLate($conflictRow, 'Paymos invoice was paid late and requires manual review.');
                     }
                     if (self::isCompletedPayment($conflictRow) && $this->paymentAwaitsBlesta($conflictRow)) {
@@ -312,7 +312,7 @@ final class CheckoutService
                             'reused' => true,
                         );
                     }
-                    if (!$conflictNewAttempt) {
+                    if (!$conflictNewAttempt && $this->matchesActiveEnvironment($conflictRow)) {
                         $this->closeBeforeReplacing($conflictRow);
                     }
                 }
@@ -392,8 +392,20 @@ final class CheckoutService
     /**
      * @param array<string, mixed> $row
      */
+    private function matchesActiveEnvironment(array $row): bool
+    {
+        return strtolower(trim((string) ($row['environment'] ?? ''))) === $this->config->environment();
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
     private function paymentAwaitsBlesta(array $row): bool
     {
+        if (!$this->matchesActiveEnvironment($row)
+            || (string) ($row['project_id'] ?? '') !== $this->config->projectId()) {
+            return false;
+        }
         if ($this->transactionLookup === null || trim((string) ($row['payment_url'] ?? '')) === '') {
             return false;
         }
@@ -628,6 +640,10 @@ final class CheckoutService
      */
     private function closeBeforeReplacing(array $row): void
     {
+        if (!$this->matchesActiveEnvironment($row)) {
+            return;
+        }
+
         if (!empty($row['paid_late_noted'])) {
             $this->blockPaidLate($row, 'Paymos invoice was paid late and requires manual review.');
         }

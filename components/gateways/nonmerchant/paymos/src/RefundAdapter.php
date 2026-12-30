@@ -317,9 +317,6 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 || $refundConfig['refund_contract_version'] !== 1) {
                 return 'refund_reconnect_required';
             }
-            if ($refundConfig['refunds_enabled'] !== true) {
-                return 'refund_not_enabled';
-            }
 
             foreach ($this->store->externalForPayment($intent->paymentKey()) as $external) {
                 if (($external['observation']['invoice_id'] ?? $intent->invoiceId()) !== $intent->invoiceId()) {
@@ -558,10 +555,12 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
         if ($intent === null) {
             $invoiceSnapshot = $this->snapshots->findByInvoiceId((string) $wire['invoice_id']);
-            if ($invoiceSnapshot === null
-                || (string) ($invoiceSnapshot['environment'] ?? '') !== $environment
+            if ($invoiceSnapshot === null) {
+                return;
+            }
+            if ((string) ($invoiceSnapshot['environment'] ?? '') !== $environment
                 || (string) ($invoiceSnapshot['project_id'] ?? '') !== (string) $wire['project_id']) {
-                throw new \RuntimeException('refund_unbound_review');
+                throw new \RuntimeException('refund_callback_scope_conflict');
             }
 
             $this->observeExternalRefund($wire, $environment, $invoiceSnapshot);
@@ -876,7 +875,6 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $refundConfig = $this->credentialStore->refundConfig($environment);
             $capable = in_array('invoice_refunds_v1', $refundConfig['capabilities'], true)
                 && $refundConfig['refund_contract_version'] === 1
-                && $refundConfig['refunds_enabled'] === true
                 && $refundConfig['project_id'] === (string) $mapping['project_id'];
 
             if ($capable && !$hasBlocking && !$hasCompletedFull) {

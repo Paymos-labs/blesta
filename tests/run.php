@@ -6366,5 +6366,379 @@ runTest('11.23 Environment isolation: sandbox-in-live, live-in-sandbox, strict b
     }
 });
 
+runTest('11.24 B9-03 & D8-04: cross-env checkout isolation and stale refunds_enabled=false removal', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1764095000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials(false, true)); // D8-04: refunds_enabled=false with valid contract v1
+    $snapshots = new SnapshotStore($db, $clock);
+
+    $liveConfig = Config::fromStore(array('mode' => 'live'), $credStore);
+    $liveRequests = array();
+    $liveTransport = new SpyTransport(function (array $req) use (&$liveRequests): HttpResponse {
+        $liveRequests[] = $req;
+        $path = (string) parse_url($req['url'], PHP_URL_PATH);
+        if ($req['method'] === 'POST' && $path === '/v1/invoices') {
+            $body = json_decode((string) $req['body'], true);
+            $ext = (string) ($body['external_order_id'] ?? 'ext');
+            return jsonResponse(201, array(
+                'invoice_id' => 'inv_live_' . $ext,
+                'project_id' => 'prj_live_blesta_001',
+                'status' => 'awaiting_client',
+                'is_test' => false,
+                'payment_url' => 'https://checkout.paymos.io/inv_live_' . $ext,
+            ));
+        }
+        throw new \RuntimeException('Unexpected request in cross-env checkout: ' . $req['method'] . ' ' . $path);
+    });
+
+    // B9-03 Case 1: Sandbox completed payment awaiting Blesta confirmation must NEVER leak sandbox payment_url into LIVE
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1301_r0',
+        'paymos_invoice_id' => 'inv_sbx_paid_1301',
+        'platform_ref' => 'inv_1301',
+        'blesta_invoice_id' => 1301,
+        'client_id' => '71',
+        'amount' => '40',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_blesta_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_paid_1301',
+        'transaction_id' => '0xsbx_tx_1301',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+    ));
+    $lookupCalled = 0;
+    $coLive = new CheckoutService(
+        $liveConfig,
+        $snapshots,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $liveTransport),
+        null,
+        $clock,
+        null,
+        static function (string $txId) use (&$lookupCalled): ?bool {
+            $lookupCalled++;
+            return false;
+        }
+    );
+    $res1301 = $coLive->createCheckout('71', '40.00', 'USD', array(array('id' => 1301, 'amount' => '40.00')));
+    assertSame(false, $res1301['reused'], 'LIVE checkout must NOT reuse sandbox unconfirmed payment.');
+    assertSame('https://checkout.paymos.io/inv_live_blesta_inv_1301_r1', $res1301['payment_url']);
+    assertSame(0, $lookupCalled, 'paymentAwaitsBlesta must short-circuit on environment mismatch.');
+
+    // B9-03 Case 1b: Same-env LIVE payment with DIFFERENT project_id must also NOT reuse old payment_url
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1302_r0',
+        'paymos_invoice_id' => 'inv_live_oldprj_1302',
+        'platform_ref' => 'inv_1302',
+        'blesta_invoice_id' => 1302,
+        'client_id' => '72',
+        'amount' => '40',
+        'currency' => 'USD',
+        'environment' => 'live',
+        'project_id' => 'prj_live_other_project',
+        'payment_url' => 'https://checkout.paymos.io/inv_live_oldprj_1302',
+        'transaction_id' => '0xlive_oldprj_1302',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+    ));
+    $res1302 = $coLive->createCheckout('72', '40.00', 'USD', array(array('id' => 1302, 'amount' => '40.00')));
+    assertSame(false, $res1302['reused'], 'LIVE checkout must NOT reuse payment from a different project_id.');
+    assertSame('https://checkout.paymos.io/inv_live_blesta_inv_1302_r1', $res1302['payment_url']);
+
+    // B9-03 Case 2: Sandbox paid_late_noted snapshot must NOT block LIVE checkout
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1303_r0',
+        'paymos_invoice_id' => 'inv_sbx_late_1303',
+        'platform_ref' => 'inv_1303',
+        'blesta_invoice_id' => 1303,
+        'client_id' => '73',
+        'amount' => '50',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_blesta_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_late_1303',
+        'status' => 'expired',
+        'paid_late_noted' => 'evt_sbx_late_1303',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+    ));
+    $res1303 = $coLive->createCheckout('73', '50.00', 'USD', array(array('id' => 1303, 'amount' => '50.00')));
+    assertSame(false, $res1303['reused']);
+    assertSame('inv_live_blesta_inv_1303_r1', $res1303['paymos_invoice_id'], 'Sandbox paid_late_noted must not block LIVE checkout.');
+
+    // B9-03 Case 3: Open sandbox snapshot must NOT invoke closeBeforeReplacing or block LIVE checkout
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1304_r0',
+        'paymos_invoice_id' => 'inv_sbx_open_1304',
+        'platform_ref' => 'inv_1304',
+        'blesta_invoice_id' => 1304,
+        'client_id' => '74',
+        'amount' => '60',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_blesta_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_open_1304',
+        'status' => 'awaiting_payment',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+    ));
+    $reqsBefore1304 = count($liveRequests);
+    $res1304 = $coLive->createCheckout('74', '60.00', 'USD', array(array('id' => 1304, 'amount' => '60.00')));
+    assertSame(false, $res1304['reused']);
+    assertSame('inv_live_blesta_inv_1304_r1', $res1304['paymos_invoice_id'], 'Open sandbox invoice must not block LIVE checkout.');
+    assertSame($reqsBefore1304 + 1, count($liveRequests), 'Only the LIVE create POST must be issued (no sandbox cancel).');
+
+    // D8-04: Cached refunds_enabled=false with valid invoice_refunds_v1 + refund_contract_version=1 MUST allow panel() and preflight()/submit()
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1305_r0',
+        'paymos_invoice_id' => 'inv_live_rf_1305',
+        'platform_ref' => 'inv_1305',
+        'blesta_invoice_id' => 1305,
+        'client_id' => '75',
+        'amount' => '80',
+        'currency' => 'USD',
+        'environment' => 'live',
+        'project_id' => 'prj_live_blesta_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_live_rf_1305',
+        'transaction_id' => '0xtx_rf_1305',
+        'status' => 'paid_over',
+        'final_status' => 'paid_over',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+    ));
+    $blestaTx1305 = array(
+        'id' => '9305',
+        'client_id' => '75',
+        'transaction_id' => '0xtx_rf_1305',
+        'reference_id' => 'inv_live_rf_1305',
+        'amount' => '80.00',
+        'currency' => 'USD',
+        'status' => 'approved',
+        'notes' => '',
+    );
+    $native1305 = static function (string $cmd, array $input) use (&$blestaTx1305, $snapshots): array {
+        if ($cmd === 'snapshot') {
+            return array(
+                'invoice' => array('id' => 1305, 'client_id' => '75', 'status' => 'active', 'total' => '80.00', 'currency' => 'USD'),
+                'transaction' => $blestaTx1305,
+                'mapping' => $snapshots->findPaidByBlestaInvoiceId(1305),
+            );
+        }
+        return array();
+    };
+    $rfPosts = 0;
+    $rfExtId = '';
+    $rfTransport = new SpyTransport(function (array $req) use (&$rfPosts, &$rfExtId): HttpResponse {
+        $path = (string) parse_url($req['url'], PHP_URL_PATH);
+        if ($req['method'] === 'GET' && $path === '/v1/invoices/inv_live_rf_1305') {
+            return jsonResponse(200, array(
+                'invoice_id' => 'inv_live_rf_1305',
+                'project_id' => 'prj_live_blesta_001',
+                'status' => 'paid_over',
+                'is_test' => false,
+                'order' => array('external_id' => 'blesta_inv_1305_r0', 'amount' => '80', 'currency' => 'USD'),
+                'refund_summary' => array(
+                    'can_refund_full' => true,
+                    'can_refund_overpayment' => true,
+                    'full_refund_amount' => '80',
+                    'overpayment_refund_amount' => '5',
+                ),
+            ));
+        }
+        if ($req['method'] === 'POST' && $path === '/v1/refunds') {
+            $rfPosts++;
+            $body = json_decode((string) $req['body'], true);
+            $rfExtId = (string) $body['external_order_id'];
+            return jsonResponse(201, array(
+                'withdrawal_id' => 'wd_rf_1305',
+                'invoice_id' => 'inv_live_rf_1305',
+                'mode' => $body['mode'],
+                'external_order_id' => $rfExtId,
+                'status' => 'created',
+            ));
+        }
+        if ($req['method'] === 'GET' && $path === '/v1/refunds/wd_rf_1305') {
+            return jsonResponse(200, array(
+                'withdrawal_id' => 'wd_rf_1305',
+                'invoice_id' => 'inv_live_rf_1305',
+                'project_id' => 'prj_live_blesta_001',
+                'is_test' => false,
+                'mode' => 'full',
+                'external_order_id' => $rfExtId,
+                'status' => 'created',
+                'amount' => '80',
+                'currency' => 'USDT',
+                'network' => 'TRON',
+                'first_sender' => 'TSender1305',
+            ));
+        }
+        throw new \RuntimeException('Unexpected refund request: ' . $req['method'] . ' ' . $path);
+    });
+    $intentStore1305 = new RefundIntentStore($db, $credStore, $clock);
+    $refundAdapter1305 = new RefundAdapter(
+        $liveConfig,
+        $credStore,
+        $snapshots,
+        $intentStore1305,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $rfTransport),
+        $native1305,
+        null,
+        $clock
+    );
+    $panel1305 = $refundAdapter1305->panel(1305);
+    assertSame(true, $panel1305['can_refund_full'], 'D8-04: cached refunds_enabled=false must NOT disable can_refund_full.');
+    assertSame(true, $panel1305['can_refund_overpayment'], 'D8-04: cached refunds_enabled=false must NOT disable can_refund_overpayment.');
+    $submitted1305 = $refundAdapter1305->submit(array(
+        'invoice_id' => 1305,
+        'mode' => RefundStates::FULL,
+        'request_token' => RefundIntentStore::uuid(),
+    ));
+    assertSame(1, $rfPosts, 'D8-04: preflight and submit must reach Paymos API despite cached refunds_enabled=false.');
+    assertSame('wd_rf_1305', $submitted1305->withdrawalId());
+});
+
+runTest('11.25 R8-A4-06: foreign refund webhook returns HTTP 200 with 0 API calls, commits dedup, and preserves scope conflicts', function () {
+    $db = new InMemoryDbDriver();
+    $now = 1764096000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, null, $clock);
+    $credStore->saveCredentials(sampleCredentials(true, true));
+    $snapshots = new SnapshotStore($db, $clock);
+    $eventStore = new PdoEventStore($db, $clock);
+    $intentStore = new RefundIntentStore($db, $credStore, $clock);
+    $config = Config::fromStore(array('mode' => 'sandbox'), $credStore);
+
+    // Seed a local sandbox invoice snapshot so we can contrast unknown foreign vs local scope conflicts
+    seedSnapshot($snapshots, array(
+        'external_order_id' => 'blesta_inv_1401_r0',
+        'paymos_invoice_id' => 'inv_local_1401',
+        'platform_ref' => 'inv_1401',
+        'blesta_invoice_id' => 1401,
+        'client_id' => '81',
+        'amount' => '65.00',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_blesta_001',
+        'transaction_id' => '0xtx_1401',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'created_at' => $now - 60,
+    ));
+
+    $apiCalls = array();
+    $transport = new SpyTransport(function (array $req) use (&$apiCalls): HttpResponse {
+        $apiCalls[] = $req;
+        throw new \RuntimeException('Unexpected outbound API call: ' . $req['method'] . ' ' . $req['url']);
+    });
+
+    $adapter = new RefundAdapter(
+        $config,
+        $credStore,
+        $snapshots,
+        $intentStore,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport),
+        static fn (): array => array(),
+        null,
+        $clock
+    );
+
+    $processor = new CallbackProcessor(
+        $config,
+        $snapshots,
+        $eventStore,
+        static fn (Config $c, string $e): Client => new Client($c->clientConfig($e), $transport),
+        null,
+        static function ($evt, string $env) use ($adapter): void {
+            $adapter->callback($evt, $env);
+        },
+        null,
+        $clock
+    );
+
+    // 1. Foreign refund webhook (unknown invoice_id on shared Paymos project) -> HTTP 200, 0 API calls, dedup committed
+    $foreignBody = json_encode(array(
+        'event_id' => 'evt_blesta_foreign_rf_1401',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => array(
+            'type' => 'refund',
+            'withdrawal_id' => 'wd_foreign_1401',
+            'invoice_id' => 'inv_foreign_other_store_999',
+            'project_id' => 'prj_sandbox_blesta_001',
+            'external_order_id' => 'other_store_refund_1401',
+            'mode' => 'full',
+            'status' => 'completed',
+            'is_test' => true,
+        ),
+    ));
+    $foreignSig = signWebhook($foreignBody, 'whsec_sandbox_blesta_secret_001', $now);
+
+    $res1 = $processor->handle($foreignBody, $foreignSig, $now);
+    assertSame(200, $res1['http_status'], 'R8-A4-06: foreign refund webhook must return HTTP 200.');
+    assertSame('refund_processed', $res1['status']);
+    assertSame(0, count($apiCalls), 'R8-A4-06: foreign refund webhook must make 0 API calls.');
+    assertSame(true, $eventStore->isCommitted('evt_blesta_foreign_rf_1401'), 'R8-A4-06: foreign refund webhook must commit dedup.');
+    assertSame(0, count($db->tables[RefundIntentStore::EXTERNAL_TABLE]), 'R8-A4-06: foreign refund must not store external observation.');
+
+    // Redelivery hits duplicate immediately with 0 API calls
+    $resDup = $processor->handle($foreignBody, $foreignSig, $now);
+    assertSame(200, $resDup['http_status'], 'R8-A4-06: replayed foreign refund returns HTTP 200.');
+    assertSame(true, $resDup['duplicate'], 'R8-A4-06: replayed foreign refund is deduplicated.');
+    assertSame(0, count($apiCalls), 'R8-A4-06: replayed foreign refund must make 0 API calls.');
+
+    // 2. Known local snapshot with mismatched project_id -> preserves refund_callback_scope_conflict (HTTP 400, 0 API calls, dedup released)
+    $wrongProjectBody = json_encode(array(
+        'event_id' => 'evt_blesta_scope_prj_1401',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => array(
+            'type' => 'refund',
+            'withdrawal_id' => 'wd_scope_prj_1401',
+            'invoice_id' => 'inv_local_1401',
+            'project_id' => 'prj_wrong_project_999',
+            'external_order_id' => 'dash_wrong_prj_1401',
+            'mode' => 'overpayment',
+            'status' => 'completed',
+            'is_test' => true,
+        ),
+    ));
+    $wrongProjectRes = $processor->handle($wrongProjectBody, signWebhook($wrongProjectBody, 'whsec_sandbox_blesta_secret_001', $now), $now);
+    assertSame(400, $wrongProjectRes['http_status'], 'R8-A4-06: mismatched project on local snapshot must return HTTP 400.');
+    assertSame('rejected', $wrongProjectRes['status']);
+    assertSame(0, count($apiCalls), 'R8-A4-06: scope conflict must reject before API calls.');
+    assertSame(false, $eventStore->isCommitted('evt_blesta_scope_prj_1401'), 'R8-A4-06: rejected scope conflict must release dedup.');
+
+    // 3. Known local snapshot (sandbox) receiving a live-signed refund webhook -> preserves refund_callback_scope_conflict (HTTP 400, 0 API calls)
+    $wrongEnvBody = json_encode(array(
+        'event_id' => 'evt_blesta_scope_env_1401',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => array(
+            'type' => 'refund',
+            'withdrawal_id' => 'wd_scope_env_1401',
+            'invoice_id' => 'inv_local_1401',
+            'project_id' => 'prj_sandbox_blesta_001',
+            'external_order_id' => 'dash_wrong_env_1401',
+            'mode' => 'overpayment',
+            'status' => 'completed',
+            'is_test' => false,
+        ),
+    ));
+    $wrongEnvRes = $processor->handle($wrongEnvBody, signWebhook($wrongEnvBody, 'whsec_live_blesta_secret_001', $now), $now);
+    assertSame(400, $wrongEnvRes['http_status'], 'R8-A4-06: mismatched env on local snapshot must return HTTP 400.');
+    assertSame('rejected', $wrongEnvRes['status']);
+    assertSame(0, count($apiCalls), 'R8-A4-06: env conflict must reject before API calls.');
+    assertSame(false, $eventStore->isCommitted('evt_blesta_scope_env_1401'), 'R8-A4-06: env conflict must release dedup.');
+});
+
 echo "\nBlesta test summary: {$passed} passed, {$failed} failed.\n";
 exit($failed === 0 ? 0 : 1);
